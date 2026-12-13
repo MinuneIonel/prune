@@ -75,7 +75,7 @@ struct ContentView: View {
                     RulesBrowser(category: c, selectedRuleID: $selectedRuleID)
                 }
             }
-            .toolbar { MainToolbar() }
+            .toolbar { MainToolbar(sidebar: sidebar ?? .map) }
             .sheet(isPresented: Binding(get: { model.offloadSession != nil },
                                         set: { if !$0 { model.dismissOffload() } })) {
                 OffloadSheet().environment(model).interactiveDismissDisabled(model.offloadSession?.isRunning ?? false)
@@ -104,39 +104,90 @@ struct ContentView: View {
 
 struct MainToolbar: ToolbarContent {
     @Environment(GroundControlModel.self) private var model
+    let sidebar: SidebarSelection
+
+    private var showsCleanActions: Bool {
+        switch sidebar {
+        case .all, .category, .history: true
+        case .map, .projects, .offload, .offloaded: false
+        }
+    }
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            if model.isScanning {
-                Button { model.cancelScan() } label: {
-                    Label("Stop Scan", systemImage: "stop.circle")
+            switch sidebar {
+            case .map:
+                if model.atlas.isScanning {
+                    Button { model.atlas.cancelScan() } label: {
+                        Label("Stop Mapping", systemImage: "stop.circle")
+                    }
+                    .help("Stop mapping")
+                } else {
+                    Button { model.atlas.startScan() } label: {
+                        Label("Map Again", systemImage: "arrow.clockwise")
+                    }
+                    .help("Map this folder again (⌘R)")
                 }
-                .help("Stop scanning")
-            } else {
-                Button { model.startScanAll() } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
+            case .projects:
+                Button { model.startProjectScan() } label: {
+                    Label("Rescan Projects", systemImage: "arrow.clockwise")
                 }
-                .help("Rescan everything (⌘R)")
+                .disabled({ if case .scanning = model.projectScanState { return true }; return false }())
+                .help("Rescan projects (⌘R)")
+            case .offload, .offloaded:
+                Button {
+                    Task {
+                        await model.refreshAllOffloads()
+                        await model.scanOffloadCandidates()
+                    }
+                } label: {
+                    Label("Recheck Drives", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.links.isComparing)
+                .help("Recheck external drives and offload status (⌘R)")
+            case .history:
+                Button {
+                    model.reloadHistory()
+                    model.refreshDisk()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .help("Reload clean history (⌘R)")
+            case .all, .category:
+                if model.isScanning {
+                    Button { model.cancelScan() } label: {
+                        Label("Stop Scan", systemImage: "stop.circle")
+                    }
+                    .help("Stop scanning")
+                } else {
+                    Button { model.startScanAll() } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .help("Rescan everything (⌘R)")
+                }
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                Task { await model.quickClean() }
-            } label: {
-                Label("Quick Clean", systemImage: "sparkles")
-            }
-            .help("Select every safe item (\(ByteFormat.string(model.safeReclaimable))) and review (⇧⌘K)")
-            .disabled(model.safeReclaimable == 0 || model.isScanning)
-
             let plan = model.plan
-            Button {
-                Task { await model.review() }
-            } label: {
-                Text(plan.isEmpty ? "Review…" : "Review \(selectionSummary(plan))…")
+            if showsCleanActions {
+                Button {
+                    Task { await model.quickClean() }
+                } label: {
+                    Label("Quick Clean", systemImage: "sparkles")
+                }
+                .help("Select every safe item (\(ByteFormat.string(model.safeReclaimable))) and review (⇧⌘K)")
+                .disabled(model.safeReclaimable == 0 || model.isScanning)
             }
-            .prominentActionButtonStyle()
-            .help("Review the selected items before anything is removed (⌘↩)")
-            .disabled(plan.isEmpty)
+            if showsCleanActions || !plan.isEmpty {
+                Button {
+                    Task { await model.review() }
+                } label: {
+                    Text(plan.isEmpty ? "Review…" : "Review \(selectionSummary(plan))…")
+                }
+                .prominentActionButtonStyle()
+                .help("Review the selected items before anything is removed (⌘↩)")
+                .disabled(plan.isEmpty)
+            }
         }
     }
 

@@ -198,11 +198,12 @@ struct PortabilityTests {
             ctx.appSources = .only([f.home.appending(path: "Applications")])
             return try await OrphanedAppData.rule.resolve(ctx).map(\.id).sorted()
         }
-        // Default: the owner's prefix is held back, so behaviour on the original Mac is unchanged.
-        #expect(try await orphans(Settings().ownBundleIDPrefixes) == ["orphan:com.acme.notes", "orphan:com.acmetools.viewer"])
+        // Default on a fresh install: no machine-specific author bundle-ID prefixes are held back.
+        #expect(Settings().ownBundleIDPrefixes.isEmpty)
+        #expect(try await orphans(Settings().ownBundleIDPrefixes).count == 3)
         // A prefix (with or without the trailing dot) matches whole components only.
         #expect(try await orphans(["com.acme"]) == ["orphan:com.acmetools.viewer", "orphan:uk.co.tom-jordan.majortom"])
-        #expect(try await orphans([]).count == 3)
+        #expect(try await orphans(["uk.co.tom-jordan."]) == ["orphan:com.acme.notes", "orphan:com.acmetools.viewer"])
         #expect(OrphanedAppData.isOwnPrefix("com.acme.notes", "com.acme."))
         #expect(!OrphanedAppData.isOwnPrefix("com.acmetools.viewer", "com.acme."))
         #expect(!OrphanedAppData.isOwnPrefix("com.acme.notes", " . "))

@@ -2,7 +2,7 @@
 // Draws the app icon with CoreGraphics — no image tools, no downloads. Tweak the numbers and re-run.
 //
 //   swift scripts/make-icon.swift --previews design/icon-candidates   # 512 px PNG of each candidate + a size sheet
-//   swift scripts/make-icon.swift --iconset build/AppIcon.iconset [--candidate a|b|c]   # input for `iconutil -c icns`
+//   swift scripts/make-icon.swift --iconset build/AppIcon.iconset [--candidate a|b|c|p]   # input for `iconutil -c icns`
 //
 // Candidates (all on the macOS rounded-square grid: 824 px shape on a 1024 px canvas):
 //   a  "Orbit"       — night-blue tile, a pale planet with a tilted orbit; the bright part of the orbit is a gauge.
@@ -518,7 +518,7 @@ do {
         }
         print("Wrote \(folder.path) (candidate \(name))")
     } else {
-        print("usage: swift scripts/make-icon.swift --previews <dir> [--sheet <png>] | --iconset <dir> [--candidate a|b|c]")
+        print("usage: swift scripts/make-icon.swift --previews <dir> [--sheet <png>] | --iconset <dir> [--candidate a|b|c|p]")
         exit(2)
     }
 } catch {

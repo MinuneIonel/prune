@@ -15,14 +15,24 @@ public final class AtlasModel {
     public private(set) var progress: SpaceMapScanner.Progress?
     /// The folder being mapped.
     public private(set) var root: URL
+    /// Free/total space of the volume holding `root` (updates when mapping an external drive).
+    public private(set) var volumeDisk: DiskStatus
     /// Path of the folder the map is zoomed into; nil = the root.
     public private(set) var focusPath: String?
     public internal(set) var message: String?
 
+    /// Current app settings provider (used so project roots stay up to date).
+    @ObservationIgnored public var settingsProvider: (() -> Settings)?
+    /// Called after an item is moved to the Trash so the host model can reload History and disk space.
+    @ObservationIgnored public var onTrashFinished: (() -> Void)?
+
     public init(environment: AppEnvironment) {
         self.environment = environment
         self.root = environment.context.home
+        self.volumeDisk = DiskStatus.measure(environment.context.home)
     }
+
+    public func clearMessage() { message = nil }
 
     public var home: URL { environment.context.home }
 
@@ -58,6 +68,7 @@ public final class AtlasModel {
     public func startScan(root newRoot: URL? = nil) {
         guard !isScanning else { return }
         if let newRoot { root = newRoot.standardizedFileURL; focusPath = nil }
+        volumeDisk = DiskStatus.measure(root)
         let scanner = SpaceMapScanner(root: root, home: environment.context.home,
                                       keepBytes: environment.isFixture ? 50_000 : 1_000_000)
         self.scanner = scanner
@@ -79,6 +90,7 @@ public final class AtlasModel {
             } else if !scanner.cancel.isCancelled {
                 self.message = "That folder can't be read."
             }
+            self.volumeDisk = DiskStatus.measure(self.root)
             self.isScanning = false
             self.progress = nil
             self.scanner = nil
@@ -96,23 +108,99 @@ public final class AtlasModel {
 
     /// Why a node can't be moved to the Trash from the map, or nil when it can.
     public func trashRefusal(_ node: MapNode) -> String? {
-        let validator = PathValidator(context: environment.context)
-        let home = environment.context.home.path(percentEncoded: false).trimmingCharacters(in: ["/"])
+        let homeURL = environment.context.home.standardizedFileURL
+        let home = homeURL.path(percentEncoded: false).trimmingCharacters(in: ["/"])
         let path = node.path.trimmingCharacters(in: ["/"])
-        if !path.hasPrefix(home + "/") { return "Only things in your home folder can be moved to the Trash from here." }
-        if validator.protectedPaths.contains(where: { $0.trimmingCharacters(in: ["/"]) == path }) {
-            return "This folder is part of macOS's layout and stays."
+        if !path.hasPrefix(home + "/") {
+            return "Only things in your home folder can be moved to the Trash from here."
         }
-        if path.hasPrefix(home + "/Library/") { return "Library items are handled under Clean Up, where each one explains what removing it costs." }
-        if node.origin == .applePhotos || node.name.hasSuffix(".photoslibrary") { return "Photo libraries are managed by Photos." }
+        let rel = String(path.dropFirst(home.count + 1))
+        if rel == "Library" || rel.hasPrefix("Library/") {
+            return "Library items are handled under Clean Up, where each one explains what removing it costs."
+        }
+        if node.origin == .applePhotos || node.name.lowercased().hasSuffix(".photoslibrary") {
+            return "Photo libraries are managed by Photos."
+        }
+        if UserFilesPolicy.isManagedLibrary(name: node.name) {
+            return "App-managed libraries (Photos, Music, Final Cut, Capture One, …) stay."
+        }
+        if rel == "Movies/TV" || rel.hasPrefix("Movies/TV/") || rel == "Music/Music" || rel.hasPrefix("Music/Music/") {
+            return "App-managed media folders stay."
+        }
+        if node.name == ".git" {
+            return "Git metadata stays — removing it would break repository history."
+        }
+        let settings = settingsProvider?() ?? environment.context.settings
+        let validator = PathValidator(
+            home: homeURL,
+            allowedSystemRoots: environment.context.allowedSystemRoots,
+            projectRoots: settings.expandedProjectRoots(home: homeURL)
+        )
+        let url = URL(filePath: node.path)
+        do {
+            try validator.validate(url, bases: [homeURL])
+            try validator.validateUserFile(url, bases: [homeURL])
+        } catch let err {
+            return Self.refusalMessage(for: err)
+        }
+        if node.isDirectory, UserFilesPolicy.isProjectDirectory(node.path) {
+            return "Project folders and git repositories stay — use Projects to hibernate or offload them safely."
+        }
         return nil
     }
 
-    /// Moves one item to the Trash (the fixture's own Trash folder in fixture mode), then maps again.
+    private static func refusalMessage(for error: PathValidationError) -> String {
+        switch error {
+        case .outsideAllowedRoots, .outsideRuleBase:
+            return "Only things in your home folder can be moved to the Trash from here."
+        case .protectedLocation, .volumeRoot:
+            return "This folder is part of macOS's layout and stays."
+        case .projectRoot:
+            return "Project roots and git repositories stay — use Projects to hibernate or offload them safely."
+        case .insideProject:
+            return "Files inside a project or git repository stay — use Projects to manage them."
+        case .managedLibrary:
+            return "App-managed libraries (Photos, Music, Final Cut, Capture One, …) stay."
+        case .insidePackage:
+            return "Items inside an app bundle, library, or package can't be trashed individually."
+        case .symlinkEscape:
+            return "This path goes through a symbolic link outside your home folder and stays."
+        case .missing:
+            return "This item is no longer on disk."
+        case .notAbsolute, .relativeComponents:
+            return "This path can't be verified safely."
+        }
+    }
+
+    /// Moves one item to the Trash (the fixture's own Trash folder in fixture mode), logs it, then maps again.
     public func moveToTrash(_ node: MapNode) {
-        guard trashRefusal(node) == nil, !isScanning else { return }
+        if let reason = trashRefusal(node) {
+            message = reason
+            return
+        }
+        guard !isScanning else { return }
         do {
             try environment.remover.trash(URL(filePath: node.path))
+            let item = HistoryEntry.ItemRecord(
+                ruleID: "space-map",
+                itemID: node.path,
+                displayName: node.name,
+                path: node.path,
+                method: "move to Trash",
+                estimatedBytes: node.size,
+                succeeded: true,
+                error: nil
+            )
+            let entry = HistoryEntry(
+                id: UUID(),
+                date: Date(),
+                ruleIDs: ["space-map"],
+                items: [item],
+                estimatedBytes: node.size,
+                reclaimedBytes: 0
+            )
+            try? environment.history.append(entry)
+            onTrashFinished?()
             startScan()
         } catch {
             message = "Couldn't move “\(node.name)” to the Trash: \(error.localizedDescription)"

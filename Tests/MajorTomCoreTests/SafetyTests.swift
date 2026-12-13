@@ -144,6 +144,26 @@ struct CleanEngineTests {
         #expect(history.first?.reclaimedBytes == 0)  // injected free-space probe didn't change
     }
 
+    @Test func ruleScopedSizeKeysPreventCrossRuleCollisions() async throws {
+        let f = try Fixture()
+        let a = try f.file("cache/shared", bytes: 1_000)
+        let ruleA = Rule(id: "rule-a", title: "A", category: .system, tier: .safe, impact: "", recovery: "", regenCost: "",
+                         method: .delete, baseDirectories: { [$0.path("cache")] },
+                         resolve: { ctx in [Item(id: "same-id", displayName: "shared", path: ctx.path("cache/shared"))] })
+        let ruleB = Rule(id: "rule-b", title: "B", category: .system, tier: .safe, impact: "", recovery: "", regenCost: "",
+                         method: .delete, baseDirectories: { [$0.path("cache")] },
+                         resolve: { ctx in [Item(id: "same-id", displayName: "shared", path: ctx.path("cache/shared"))] })
+        let report = await engine(f, rules: [ruleA, ruleB]).clean(
+            [CleanRequest(ruleID: "rule-a", itemIDs: ["same-id"]), CleanRequest(ruleID: "rule-b", itemIDs: ["same-id"])],
+            sizes: ["rule-a::same-id": 111, "rule-b::same-id": 222],
+            execute: false
+        )
+        #expect(report.outcomes.count == 2)
+        #expect(report.outcomes[0].estimatedBytes == 111)
+        #expect(report.outcomes[1].estimatedBytes == 222)
+        #expect(f.exists(a))
+    }
+
     @Test func refusesItemsNotProducedByResolver() async throws {
         let f = try Fixture()
         try f.file("cache/a")
