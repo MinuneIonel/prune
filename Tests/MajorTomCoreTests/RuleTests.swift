@@ -170,6 +170,18 @@ struct RuleTests {
         #expect(SystemRules.claudeDesktop.method == .reportOnly)
     }
 
+    @Test func genericCachesExcludesAdobeCameraRaw2OwnedByMediaRule() async throws {
+        let f = try Fixture()
+        try f.file("Library/Caches/Adobe Camera Raw 2/blob.dat", bytes: 100_000)
+        try f.file("Library/Caches/SomeOtherApp/blob.dat", bytes: 100_000)
+        let ctx = f.context()
+        let generic = try await resolve(SystemRules.genericCaches, ctx)
+        #expect(generic.map(\.displayName) == ["SomeOtherApp"])
+        let acr = try await resolve(MediaRules.adobeMediaCache, ctx)
+        #expect(acr.map(\.displayName) == ["Camera Raw cache"])
+        #expect(acr.first?.path?.lastPathComponent == "Adobe Camera Raw 2")
+    }
+
     @Test func byteParsing() {
         #expect(ByteFormat.parse("2.4GB") == 2_400_000_000)
         #expect(ByteFormat.parse("512kB") == 512_000)

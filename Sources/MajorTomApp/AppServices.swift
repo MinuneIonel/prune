@@ -65,13 +65,17 @@ final class AppServices {
         }
     }
 
-    /// With the main window closed the app lives in the menu bar only (no Dock icon).
+    /// With all regular windows (main + Settings) closed, the app lives in the menu bar only (no Dock icon).
     func mainWindowClosed() {
         // The closing window is still "visible" while SwiftUI tears it down; look once it's gone.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             MainActor.assumeIsolated {
-                let open = NSApp.windows.contains { $0.isVisible && !$0.isSheet && $0.identifier?.rawValue.hasPrefix("main") == true }
-                if !open { NSApp.setActivationPolicy(.accessory) }
+                let hasRegularWindow = NSApp.windows.contains { window in
+                    guard window.isVisible, !window.isSheet, window.level == .normal else { return false }
+                    let name = String(describing: type(of: window))
+                    return !name.contains("MenuBarExtra") && !name.contains("StatusBar")
+                }
+                if !hasRegularWindow { NSApp.setActivationPolicy(.accessory) }
             }
         }
     }

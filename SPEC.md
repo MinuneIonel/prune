@@ -1,7 +1,7 @@
 # Major Tom — spec (as built)
 
 Personal, developer-oriented disk cleaner for macOS ("Ground Control to Major Tom: you're running out of space").
-Not distributed: no sandbox, no App Store, ad-hoc signed. Runs on any Mac with macOS 26 (built on Apple Silicon);
+Not distributed: no sandbox, no App Store, ad-hoc signed. Runs on any Mac with macOS 15 or newer (built on Apple Silicon);
 nothing in it assumes a particular user, folder layout, toolchain or NAS.
 
 ## Hard safety rules
@@ -16,19 +16,19 @@ nothing in it assumes a particular user, folder layout, toolchain or NAS.
    not reached through a symlink escaping it. Trash-only rules additionally refuse paths inside a repository,
    project, package or app-managed library.
 4. Never use `sudo`. Admin-only fixes are shown as a command for the user to run.
-5. Every real clean, hibernation and offload is appended to `~/Library/Application Support/MajorTom/history.jsonl`.
+5. Every real clean, hibernation and offload is appended to `~/Library/Application Support/Prune/history.jsonl`.
 
 ## Stack and layout
 
-Swift 6.2 (language mode 6, strict concurrency), SwiftUI, macOS 26. Swift package, no dependencies:
+Swift 6.2+ (language mode 6, strict concurrency), SwiftUI, macOS 15+. Swift package, no dependencies:
 
 ```
 Sources/MajorTomCore/   scanner, rules, clean engine, path validation, projects, offload, settings, history, fixtures
 Sources/GroundControl/  @MainActor @Observable view models, AppEnvironment (live / fixture), SpaceWatch
 Sources/MajorTomApp/    SwiftUI app: main window + MenuBarExtra + Settings
-Sources/majortom/       CLI: scan, rules, clean [--execute], history, projects, offload (JSON with --json)
+Sources/majortom/       CLI: scan, rules, clean [--execute], history, projects, offload, map, compare (JSON with --json)
 Tests/                  Swift Testing, fixture-based (MajorTomCoreTests, GroundControlTests)
-scripts/bundle.sh       release build -> build/MajorTom.app + build/majortom (Info.plist, icon, ad-hoc codesign)
+scripts/bundle.sh       release build -> build/Prune.app + build/majortom (Info.plist, icon, ad-hoc codesign)
 scripts/install.sh      bundle + copy to /Applications (or ~/Applications), no sudo
 scripts/make-icon.swift draws the app icon (CoreGraphics) -> design/AppIcon.icns
 ```

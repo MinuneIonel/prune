@@ -72,10 +72,12 @@ struct EmptyHomeModelTests {
     @Test func ownBundleIDPrefixesAreEditable() throws {
         let w = try World()
         let m = GroundControlModel(environment: w.env)
+        #expect(m.settings.ownBundleIDPrefixes.isEmpty)
         m.addOwnBundleIDPrefix("  com.acme. ")
         m.addOwnBundleIDPrefix("nodots")
-        #expect(m.settings.ownBundleIDPrefixes == ["uk.co.tom-jordan.", "com.acme."])
-        m.removeOwnBundleIDPrefix("uk.co.tom-jordan.")
+        m.addOwnBundleIDPrefix("dev.example.")
+        #expect(m.settings.ownBundleIDPrefixes == ["com.acme.", "dev.example."])
+        m.removeOwnBundleIDPrefix("dev.example.")
         #expect(w.world.settingsStore.load().ownBundleIDPrefixes == ["com.acme."])
     }
 }

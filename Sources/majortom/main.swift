@@ -4,7 +4,7 @@ import MajorTomCore
 // Minimal argument handling (no third-party dependency needed for four subcommands).
 
 let usage = """
-majortom — Ground Control's command line
+majortom — Prune's command line
 
 USAGE
   majortom scan [--rule <id>]... [--items] [--json] [--large-mb N] [--old-days N] [--old-min-mb N]
@@ -13,8 +13,8 @@ USAGE
   majortom history [--json]
   majortom projects [--stale] [--dirs] [--json]
   majortom offload [--candidates] [--json]
-  majortom map [--path <folder>]
-  majortom compare --from <folder> --to <backup folder>
+  majortom map [--path <folder>] [--json]
+  majortom compare --from <folder> --to <backup folder> [--json]
 
 clean is a DRY RUN unless --execute is given. Without --item, every cleanable
 item of the rule is selected (protected and report-only items are never touched).
@@ -23,11 +23,10 @@ projects lists projects under the configured roots with their strippable
 directories (sizes, restore commands, git warnings). It never changes anything;
 hibernating is done from the app's review sheet.
 
-offload shows whether the NAS destination is a mounted network share, and what
-has been offloaded (with each archive's restore command). --candidates also lists
-what could be offloaded (stale projects, Xcode Archives, large cold files) with
-sizes. It never copies, moves or deletes anything; offloading and restoring are
-done from the app.
+offload shows external drive status, saved linked folders, and archived offloads
+(with each archive's restore command). --candidates also lists what could be
+offloaded (stale projects, Xcode Archives, large cold files) with sizes. It never
+copies, moves or deletes anything; offloading and restoring are done from the app.
 
 map walks a folder (default: home) and prints what takes the space, by kind and
 by where it came from. compare shows which top-level items of a folder are on its
@@ -49,14 +48,18 @@ struct Args {
         rest = rest.dropFirst()
         let valued: Set<String> = ["--rule", "--item", "--action", "--large-mb", "--old-days", "--old-min-mb", "--path",
                                    "--from", "--to"]
+        let allowedFlags: Set<String> = ["--items", "--json", "--flagged", "--execute", "--stale", "--dirs",
+                                         "--candidates", "--help"]
         while let a = rest.first {
             rest = rest.dropFirst()
             if valued.contains(a) {
                 guard let v = rest.first else { throw CLIError("\(a) needs a value") }
                 rest = rest.dropFirst()
                 values[a, default: []].append(v)
-            } else if a.hasPrefix("--") {
+            } else if allowedFlags.contains(a) {
                 flags.insert(a)
+            } else if a.hasPrefix("-") {
+                throw CLIError("unknown option: \(a)\n\n\(usage)")
             } else {
                 throw CLIError("unexpected argument: \(a)\n\n\(usage)")
             }
@@ -241,7 +244,8 @@ func cleanCommand(_ args: Args) async throws {
             for id in ids where !result.items.contains(where: { $0.id == id || $0.displayName == id }) {
                 throw CLIError("no item \(id) in \(ruleID) (use `majortom scan --rule \(ruleID) --json` for ids)")
             }
-            items = result.items.filter { ids.contains($0.id) || ids.contains($0.displayName) }
+            let base = args.has("--flagged") ? items : result.items
+            items = base.filter { ids.contains($0.id) || ids.contains($0.displayName) }
         }
         let sizes = Dictionary(items.map { ($0.id, $0.size ?? 0) }, uniquingKeysWith: { a, _ in a })
         report = await engine.clean([CleanRequest(ruleID: ruleID, itemIDs: items.map(\.id))], sizes: sizes, execute: execute)
@@ -267,7 +271,7 @@ func cleanCommand(_ args: Args) async throws {
 func historyCommand(_ args: Args) throws {
     let entries = HistoryLog().entries()
     if args.has("--json") { try printJSON(entries); return }
-    if entries.isEmpty { print("No cleans yet. Ground Control has nothing to report."); return }
+    if entries.isEmpty { print("No cleans yet. Prune has nothing to report."); return }
     for e in entries {
         print("\(e.date)  \(e.ruleIDs.joined(separator: ","))  \(e.items.count) items  reclaimed \(fmt(e.reclaimedBytes)) (est. \(fmt(e.estimatedBytes)))")
     }
@@ -351,6 +355,17 @@ func projectsCommand(_ args: Args) async throws {
 }
 
 struct OffloadJSON: Encodable {
+    struct LinkedSummary: Encodable {
+        var name: String
+        var source: String
+        var destination: String
+        var connected: Bool
+        var status: String
+        var backedUpBytes: Int64
+        var pendingBytes: Int64
+        var offloadedBytes: Int64
+        var offloadedCount: Int
+    }
     var destination: String?
     var ready: Bool
     var status: String
@@ -359,6 +374,7 @@ struct OffloadJSON: Encodable {
     var availableBytes: Int64?
     var incompleteCopies: [String]
     var offloaded: [OffloadRecord]
+    var linkedFolders: [LinkedSummary]
     var candidates: [OffloadCandidate]?
     var candidateBytes: Int64?
 }
@@ -370,6 +386,20 @@ func offloadCommand(_ args: Args) async throws {
     let check = engine.checkDestination()
     let records = engine.store.records()
     let partials = check.isReady ? (engine.destination.map { OffloadLayout.partials(in: $0) } ?? []).map(\.path) : []
+    let linkStore = LinkStore()
+    let savedLinks = linkStore.load()
+    let linkedSummaries: [OffloadJSON.LinkedSummary] = savedLinks.map { link in
+        let linkCheck = link.destinationCheck()
+        let report = LinkScanner.report(link, previous: linkStore.lastReport(link.id))
+        let offloadedEntries = report.entries.filter { $0.state == .offloaded }
+        return OffloadJSON.LinkedSummary(
+            name: link.name, source: link.source, destination: link.destination,
+            connected: linkCheck.isReady, status: linkCheck.message,
+            backedUpBytes: report.backedUpBytes, pendingBytes: report.pendingBytes,
+            offloadedBytes: offloadedEntries.reduce(0) { $0 + $1.backupOnlyBytes },
+            offloadedCount: offloadedEntries.count
+        )
+    }
     var candidates: [OffloadCandidate]?
     if args.has("--candidates") {
         if !args.has("--json") { FileHandle.standardError.write(Data("Looking for offload candidates…\n".utf8)) }
@@ -379,14 +409,21 @@ func offloadCommand(_ args: Args) async throws {
         try printJSON(OffloadJSON(destination: engine.destination?.path, ready: check.isReady, status: check.message,
                                   fileSystem: check.status?.fileSystem, mountedFrom: check.status?.mountedFrom,
                                   availableBytes: check.status?.availableBytes, incompleteCopies: partials,
-                                  offloaded: records, candidates: candidates,
+                                  offloaded: records, linkedFolders: linkedSummaries, candidates: candidates,
                                   candidateBytes: candidates.map { $0.reduce(0) { $0 + ($1.size ?? 0) } }))
         return
     }
-    print("Destination: \(engine.destination?.path ?? "not set (choose a folder in the app's Settings → External)")")
+    print("Archive destination: \(engine.destination?.path ?? "not set (choose a folder in the app's Settings → External)")")
     print("  \(check.isReady ? "ready" : "NOT READY"): \(check.message)")
     for p in partials { print("  incomplete copy: \(p)") }
-    print("\nOffloaded (\(records.count)):")
+    if !linkedSummaries.isEmpty {
+        print("\nLinked folders (\(linkedSummaries.count)):")
+        for l in linkedSummaries {
+            print("  \(l.name): \(l.source) → \(l.destination)  [\(l.connected ? "connected" : "not connected")]")
+            print("      \(fmt(l.backedUpBytes)) backed up, \(fmt(l.pendingBytes)) pending, \(l.offloadedCount) offloaded (\(fmt(l.offloadedBytes)))")
+        }
+    }
+    print("\nArchived offloads (\(records.count)):")
     for r in records {
         let m = r.manifest
         let state: String
@@ -424,8 +461,8 @@ do {
     case "history": try historyCommand(args)
     case "projects": try await projectsCommand(args)
     case "offload": try await offloadCommand(args)
-    case "map": mapCommand(args)
-    case "compare": compareCommand(args)
+    case "map": try mapCommand(args)
+    case "compare": try compareCommand(args)
     case "help", "--help", "-h": print(usage)
     default: throw CLIError("unknown command: \(args.command)\n\n\(usage)")
     }
@@ -435,41 +472,96 @@ do {
 }
 
 
-func mapCommand(_ args: Args) {
+struct MapJSON: Encodable {
+    struct KindEntry: Encodable { var kind, title: String; var bytes: Int64 }
+    struct OriginEntry: Encodable { var id, name: String; var bytes: Int64; var fileCount: Int }
+    struct ChildEntry: Encodable { var name, path: String; var bytes: Int64; var isDirectory: Bool; var kind: String; var origin: String? }
+    var root: String
+    var totalBytes: Int64
+    var fileCount: Int
+    var unreadableFolders: Int
+    var durationSeconds: Double
+    var byKind: [KindEntry]
+    var origins: [OriginEntry]
+    var biggestChildren: [ChildEntry]
+}
+
+struct CompareJSON: Encodable {
+    var source: String
+    var destination: String
+    var connected: Bool
+    var status: String
+    var backedUpBytes: Int64
+    var pendingBytes: Int64
+    var pendingCount: Int
+    var backupOnlyBytes: Int64
+    var conflictCount: Int
+    var entries: [LinkEntry]
+}
+
+func mapCommand(_ args: Args) throws {
     let home = FileManager.default.homeDirectoryForCurrentUser
     let root = args.values["--path"]?.first.map { URL(filePath: ($0 as NSString).expandingTildeInPath) } ?? home
     guard let map = SpaceMapScanner(root: root, home: home).scan() else {
-        print("Not a readable folder: \(root.path)")
+        throw CLIError("Not a readable folder: \(root.path)")
+    }
+    let kinds = FileKind.allCases
+        .sorted(by: { map.root.bytes(of: $0) > map.root.bytes(of: $1) })
+        .filter { map.root.bytes(of: $0) > 0 }
+    if args.has("--json") {
+        try printJSON(MapJSON(
+            root: map.root.path,
+            totalBytes: map.root.size,
+            fileCount: map.fileCount,
+            unreadableFolders: map.unreadableFolders,
+            durationSeconds: map.duration,
+            byKind: kinds.map { .init(kind: $0.title.lowercased(), title: $0.title, bytes: map.root.bytes(of: $0)) },
+            origins: map.origins.prefix(25).map { .init(id: $0.origin.id, name: $0.origin.name, bytes: $0.bytes, fileCount: $0.fileCount) },
+            biggestChildren: map.root.children.prefix(20).map {
+                .init(name: $0.name, path: $0.path, bytes: $0.size, isDirectory: $0.isDirectory,
+                      kind: $0.kind.title, origin: $0.origin?.name)
+            }
+        ))
         return
     }
     print("\(root.path): \(ByteFormat.string(map.root.size)) in \(map.fileCount) files, "
         + String(format: "%.1f s", map.duration) + (map.unreadableFolders > 0 ? ", \(map.unreadableFolders) folders unreadable" : ""))
     print("\nBy kind")
-    for kind in FileKind.allCases.sorted(by: { map.root.bytes(of: $0) > map.root.bytes(of: $1) }) where map.root.bytes(of: kind) > 0 {
-        print("  \(kind.title.padding(toLength: 24, withPad: " ", startingAt: 0)) \(ByteFormat.string(map.root.bytes(of: kind)))")
+    for kind in kinds {
+        print("  \(pad(kind.title, 24))  \(lpad(ByteFormat.string(map.root.bytes(of: kind)), 10))")
     }
     print("\nWhere it comes from")
     for o in map.origins.prefix(25) {
-        print("  \(o.origin.name.padding(toLength: 28, withPad: " ", startingAt: 0)) \(ByteFormat.string(o.bytes).padding(toLength: 10, withPad: " ", startingAt: 0)) \(o.fileCount) files")
+        print("  \(pad(o.origin.name, 28))  \(lpad(ByteFormat.string(o.bytes), 10))  \(o.fileCount) files")
     }
     print("\nBiggest folders")
     for child in map.root.children.prefix(12) {
-        print("  \(child.name.padding(toLength: 28, withPad: " ", startingAt: 0)) \(ByteFormat.string(child.size).padding(toLength: 10, withPad: " ", startingAt: 0)) \(child.kind.title)\(child.origin.map { " · " + $0.name } ?? "")")
+        print("  \(pad(child.name, 28))  \(lpad(ByteFormat.string(child.size), 10))  \(child.kind.title)\(child.origin.map { " · " + $0.name } ?? "")")
     }
 }
 
-func compareCommand(_ args: Args) {
+func compareCommand(_ args: Args) throws {
     guard let from = args.values["--from"]?.first, let to = args.values["--to"]?.first else {
-        print("compare needs --from <folder> and --to <backup folder>")
-        return
+        throw CLIError("compare needs --from <folder> and --to <backup folder>")
     }
     let link = FolderLink(name: "compare", source: (from as NSString).expandingTildeInPath,
                           destination: (to as NSString).expandingTildeInPath)
+    let check = link.destinationCheck()
     let report = LinkScanner.report(link)
-    if !report.destinationConnected { print("The backup drive isn't connected: only the local side is shown.") }
+    if args.has("--json") {
+        try printJSON(CompareJSON(
+            source: link.source, destination: link.destination, connected: report.destinationConnected,
+            status: check.message, backedUpBytes: report.backedUpBytes, pendingBytes: report.pendingBytes,
+            pendingCount: report.pendingCount, backupOnlyBytes: report.backupOnlyBytes,
+            conflictCount: report.conflictCount, entries: report.entries
+        ))
+        return
+    }
+    if !report.destinationConnected { print("Backup unavailable (\(check.message)): only the local side is shown.") }
     for e in report.entries {
         let days = e.daysUntouched().map { "\($0) d" } ?? "—"
-        print("  \(e.state.rawValue.padding(toLength: 12, withPad: " ", startingAt: 0)) \(ByteFormat.string(e.localBytes).padding(toLength: 10, withPad: " ", startingAt: 0)) \(days.padding(toLength: 7, withPad: " ", startingAt: 0)) \(e.name)"
+        let shownBytes = e.state == .offloaded ? e.backupOnlyBytes : e.localBytes
+        print("  \(pad(e.state.rawValue, 12))  \(lpad(ByteFormat.string(shownBytes), 10))  \(lpad(days, 7))  \(e.name)"
             + (e.isOffloadCandidate(afterDays: link.offloadAfterDays) ? "   ← could be offloaded" : ""))
     }
     print("\(ByteFormat.string(report.backedUpBytes)) backed up, \(ByteFormat.string(report.pendingBytes)) not yet (\(report.pendingCount) files)")

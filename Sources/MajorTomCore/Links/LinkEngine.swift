@@ -58,23 +58,30 @@ public struct LinkRunReport: Sendable, Equatable {
 public struct LinkEngine: Sendable {
     static let partialSuffix = ".nspart"
     /// Files up to this size are compared by a hash of everything; bigger ones by size, date and a hash of
-    /// their first and last 4 MiB, unless `thorough`.
-    static let fullHashLimit: Int64 = 16 << 20
+    /// their first and last 4 MiB, unless `thorough`. Defaults to `OffloadEngine.defaultChecksumCapMB` (1 GB)
+    /// so both offload flows share the same verification policy from Settings.
+    public static let defaultChecksumCapBytes: Int64 = Int64(OffloadEngine.defaultChecksumCapMB) * 1_000_000
 
     public var link: FolderLink
     public var home: URL
+    public var probe: any VolumeProbe
     public var remover: any FileRemover
     public var history: HistoryLog?
-    /// Hash every byte of every file on both sides before offloading (slow on big shoots).
+    /// Files up to this size are hashed in full before offloading; bigger ones use size, date and head/tail 4 MiB.
+    public var checksumCapBytes: Int64
+    /// Hash every byte of every file on both sides before offloading (overrides `checksumCapBytes`).
     public var thorough: Bool
     public var cancel: CancellationFlag
 
-    public init(link: FolderLink, home: URL, remover: any FileRemover, history: HistoryLog? = nil,
+    public init(link: FolderLink, home: URL, probe: any VolumeProbe = LiveVolumeProbe(), remover: any FileRemover,
+                history: HistoryLog? = nil, checksumCapBytes: Int64 = LinkEngine.defaultChecksumCapBytes,
                 thorough: Bool = false, cancel: CancellationFlag = CancellationFlag()) {
         self.link = link
         self.home = home.standardizedFileURL
+        self.probe = probe
         self.remover = remover
         self.history = history
+        self.checksumCapBytes = max(1, checksumCapBytes)
         self.thorough = thorough
         self.cancel = cancel
     }
@@ -86,12 +93,21 @@ public struct LinkEngine: Sendable {
         relativePath.split(separator: "/", maxSplits: 1).first.map(String.init) ?? relativePath
     }
 
-    private func checkReady() throws {
+    @discardableResult
+    private func checkReady() throws -> VolumeStatus {
         guard FS.isDirectory(link.sourceURL) else { throw LinkError("The folder \(link.source) isn't there.") }
-        guard link.destinationConnected else { throw LinkError("The backup drive isn't connected.") }
+        let check = link.destinationCheck(probe: probe)
+        guard case .ready(let status) = check else { throw LinkError(check.message) }
         let s = URL(filePath: source).resolvingSymlinksInPath().path, d = URL(filePath: destination).resolvingSymlinksInPath().path
         if s == d || s.hasPrefix(d + "/") || d.hasPrefix(s + "/") {
             throw LinkError("The folder and its backup can't be inside each other.")
+        }
+        return status
+    }
+
+    private func ensureSameDrive(_ expected: VolumeStatus) throws {
+        guard case .ready(let now) = link.destinationCheck(probe: probe), now.identity == expected.identity else {
+            throw LinkError("The external drive went away during the operation.")
         }
     }
 
@@ -115,16 +131,17 @@ public struct LinkEngine: Sendable {
 
     private func copy(_ action: LinkRunReport.Action, entries: [String]?, execute: Bool,
                       progress: @Sendable (LinkProgress) -> Void) -> LinkRunReport {
-        do { try checkReady() } catch {
+        let drive: VolumeStatus
+        do { drive = try checkReady() } catch {
             return LinkRunReport(action: action, executed: execute,
                                  outcomes: [LinkOutcome(name: link.name, error: String(describing: error))])
         }
         let wanted: Set<FileBackupStatus> = action == .backUp ? [.missing, .changed] : [.backupOnly]
         var diffs: [FileDiff] = []
         if let entries {
-            for name in entries where validName(name) { diffs += LinkScanner.diff(link, entry: name, cancel: cancel) }
+            for name in entries where validName(name) { diffs += LinkScanner.diff(link, entry: name, probe: probe, cancel: cancel) }
         } else {
-            diffs = LinkScanner.diff(link, cancel: cancel)
+            diffs = LinkScanner.diff(link, probe: probe, cancel: cancel)
         }
         let todo = diffs.filter { wanted.contains($0.status) }
         var state = LinkProgress(totalBytes: todo.reduce(0) { $0 + $1.bytes }, totalFiles: todo.count)
@@ -140,6 +157,7 @@ public struct LinkEngine: Sendable {
             progress(state)
             if execute {
                 do {
+                    try ensureSameDrive(drive)
                     let base = state.doneBytes
                     try LinkIO.copyVerified(from: from + "/" + file.relativePath, to: to + "/" + file.relativePath,
                                             replaceExisting: action == .backUp, cancel: cancel) { written in
@@ -147,6 +165,7 @@ public struct LinkEngine: Sendable {
                         s.doneBytes = base + written
                         progress(s)
                     }
+                    try ensureSameDrive(drive)
                 } catch {
                     outcomes[name]?.error = "\(file.relativePath): \(error)"
                     continue
@@ -175,18 +194,21 @@ public struct LinkEngine: Sendable {
     }
 
     /// Frees the local copy of each named top-level item, if and only if every file in it is on the backup:
-    /// each one is compared with its copy (size, date, content) right now, then the item goes to the Trash.
+    /// each one is compared with its copy (size, date, content) right now, the local item is re-walked to make sure
+    /// nothing appeared or changed during verification, then the item goes to the Trash.
     public func offload(entries: [String], execute: Bool,
                         progress: @Sendable (LinkProgress) -> Void = { _ in }) -> LinkRunReport {
-        do { try checkReady() } catch {
+        let drive: VolumeStatus
+        do { drive = try checkReady() } catch {
             return LinkRunReport(action: .offload, executed: execute,
                                  outcomes: [LinkOutcome(name: link.name, error: String(describing: error))])
         }
-        var plans: [(name: String, files: [FileDiff], outcome: LinkOutcome)] = []
+        var plans: [(name: String, files: [FileDiff], snapshot: [String: LinkScanner.FileFact], outcome: LinkOutcome)] = []
         for name in entries {
             var outcome = LinkOutcome(name: name)
             let path = source + "/" + name
             var files: [FileDiff] = []
+            var snapshot: [String: LinkScanner.FileFact] = [:]
             if !validName(name) {
                 outcome.error = "Not an item of this folder."
             } else if protectedPaths.contains(path)
@@ -194,20 +216,28 @@ public struct LinkEngine: Sendable {
                             != URL(filePath: source).resolvingSymlinksInPath().path {
                 outcome.error = "This location is protected and is never moved to the Trash."
             } else {
-                files = LinkScanner.diff(link, entry: name, cancel: cancel).filter { $0.status != .backupOnly }
-                let unsafe = files.filter { $0.status != .backedUp }
-                if files.isEmpty {
-                    outcome.skipped = "Nothing local to free."
-                } else if !unsafe.isEmpty {
-                    outcome.skipped = "\(unsafe.count) file\(unsafe.count == 1 ? " isn't" : "s aren't") on the backup yet. Back up first."
-                    files = []
+                let walked = LinkScanner.walkWithSymlinks(source, entry: name, cancel: cancel)
+                if !walked.symlinks.isEmpty {
+                    let n = walked.symlinks.count
+                    outcome.skipped = "Contains \(n) symbolic link\(n == 1 ? "" : "s") that aren't mirrored to plain folders. Use Archive offload to preserve links."
+                } else {
+                    snapshot = walked.files
+                    files = LinkScanner.diff(link, entry: name, probe: probe, cancel: cancel).filter { $0.status != .backupOnly }
+                    let unsafe = files.filter { $0.status != .backedUp }
+                    if files.isEmpty {
+                        outcome.skipped = "Nothing local to free."
+                    } else if !unsafe.isEmpty {
+                        outcome.skipped = "\(unsafe.count) file\(unsafe.count == 1 ? " isn't" : "s aren't") on the backup yet. Back up first."
+                        files = []
+                    }
                 }
             }
-            plans.append((name, files, outcome))
+            plans.append((name, files, snapshot, outcome))
         }
         var state = LinkProgress(totalBytes: plans.reduce(0) { $0 + $1.files.reduce(0) { $0 + $1.bytes } },
                                  totalFiles: plans.reduce(0) { $0 + $1.files.count })
         var outcomes: [LinkOutcome] = []
+        let fullHashCap: Int64 = thorough ? .max : checksumCapBytes
         for plan in plans {
             var outcome = plan.outcome
             defer { outcomes.append(outcome) }
@@ -218,8 +248,9 @@ public struct LinkEngine: Sendable {
                 state.current = file.relativePath
                 progress(state)
                 do {
+                    try ensureSameDrive(drive)
                     try LinkIO.verifySame(source + "/" + file.relativePath, destination + "/" + file.relativePath,
-                                          thorough: thorough)
+                                          checksumCapBytes: fullHashCap)
                 } catch {
                     outcome.error = "\(file.relativePath): \(error)"
                     break
@@ -232,6 +263,12 @@ public struct LinkEngine: Sendable {
             outcome.bytes = plan.files.reduce(0) { $0 + $1.bytes }
             if execute {
                 do {
+                    try ensureSameDrive(drive)
+                    let again = LinkScanner.walkWithSymlinks(source, entry: plan.name, cancel: cancel)
+                    guard again.symlinks.isEmpty, Self.sameSnapshot(plan.snapshot, again.files) else {
+                        outcome.error = "Changed while it was being verified; left in place."
+                        continue
+                    }
                     try remover.trash(URL(filePath: source + "/" + plan.name))
                 } catch {
                     outcome.error = "Couldn't move it to the Trash: \(error.localizedDescription)"
@@ -242,6 +279,14 @@ public struct LinkEngine: Sendable {
         let report = LinkRunReport(action: .offload, executed: execute, outcomes: outcomes, cancelled: cancel.isCancelled)
         if execute, report.files > 0 { record(report) }
         return report
+    }
+
+    private static func sameSnapshot(_ a: [String: LinkScanner.FileFact], _ b: [String: LinkScanner.FileFact]) -> Bool {
+        guard a.count == b.count else { return false }
+        for (rel, fa) in a {
+            guard let fb = b[rel], fa.size == fb.size, abs(fa.modified - fb.modified) <= 0.000_5 else { return false }
+        }
+        return true
     }
 
     private func record(_ report: LinkRunReport) {
@@ -317,7 +362,7 @@ enum LinkIO {
     }
 
     /// Throws unless `a` and `b` are the same size, the same date and have the same content.
-    static func verifySame(_ a: String, _ b: String, thorough: Bool) throws {
+    static func verifySame(_ a: String, _ b: String, checksumCapBytes: Int64) throws {
         let fa = try facts(a)
         let fb: (size: Int64, modified: Double, st: stat)
         do { fb = try facts(b) } catch { throw LinkError("the backup copy \(error)") }
@@ -325,7 +370,7 @@ enum LinkIO {
         guard abs(fa.modified - fb.modified) <= LinkScanner.dateTolerance else {
             throw LinkError("the backup copy has a different date")
         }
-        let full = thorough || fa.size <= LinkEngine.fullHashLimit
+        let full = fa.size <= checksumCapBytes
         guard try fingerprint(a, full: full) == fingerprint(b, full: full, noCache: true) else {
             throw LinkError("the backup copy's content differs")
         }

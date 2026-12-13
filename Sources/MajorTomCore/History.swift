@@ -10,6 +10,18 @@ public struct HistoryEntry: Codable, Sendable, Identifiable {
         public var estimatedBytes: Int64?
         public var succeeded: Bool
         public var error: String?
+
+        public init(ruleID: String, itemID: String, displayName: String, path: String?,
+                    method: String, estimatedBytes: Int64?, succeeded: Bool, error: String?) {
+            self.ruleID = ruleID
+            self.itemID = itemID
+            self.displayName = displayName
+            self.path = path
+            self.method = method
+            self.estimatedBytes = estimatedBytes
+            self.succeeded = succeeded
+            self.error = error
+        }
     }
 
     public var id: UUID
@@ -20,6 +32,16 @@ public struct HistoryEntry: Codable, Sendable, Identifiable {
     public var estimatedBytes: Int64
     /// Measured change in volume free space (what was actually reclaimed).
     public var reclaimedBytes: Int64
+
+    public init(id: UUID, date: Date, ruleIDs: [String], items: [ItemRecord],
+                estimatedBytes: Int64, reclaimedBytes: Int64) {
+        self.id = id
+        self.date = date
+        self.ruleIDs = ruleIDs
+        self.items = items
+        self.estimatedBytes = estimatedBytes
+        self.reclaimedBytes = reclaimedBytes
+    }
 }
 
 /// Append-only JSON-lines log of real cleans.

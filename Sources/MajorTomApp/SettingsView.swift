@@ -413,7 +413,7 @@ struct NASSettings: View {
                         Text(mb >= 1_000_000 ? "Any size" : ByteFormat.string(Int64(mb) * 1_000_000)).tag(mb)
                     }
                 }
-                Text("After copying, every file is read back from the external drive (bypassing this Mac's cache) and compared by SHA-256. Bigger files are compared by size plus their first and last 4 MiB, so verifying a huge video doesn't take as long as copying it twice.")
+                Text("Applies to both Archived offloads and Linked Folder offloads. Every file up to this size is read back from the external drive (bypassing this Mac's cache) and compared by SHA-256; bigger files are compared by size plus their first and last 4 MiB.")
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } header: {

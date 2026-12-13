@@ -4,7 +4,6 @@ import SwiftUI
 
 enum SidebarSelection: Hashable {
     case map
-    case links
     case all
     case category(RuleCategory)
     case projects
@@ -18,6 +17,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openSettings) private var openSettings
     @State private var sidebar: SidebarSelection? = ContentView.initialSidebar()
+    @State private var offloadTab: OffloadHubView.Tab = ContentView.initialOffloadTab()
 
     /// A function, not an inline `switch`: the `@State` macro (Swift 6.4) rejects a switch expression initialiser.
     static func initialSidebar() -> SidebarSelection {
@@ -25,20 +25,23 @@ struct ContentView: View {
         case "history": return .history
         case "projects": return .projects
         case "files": return .category(.files)
-        case "offload": return .offload
+        case "offload", "links": return .offload
         case "offloaded": return .offloaded
         case "map": return .map
-        case "links": return .links
         case "clean": return .all
         default: return .map
         }
     }
+
+    static func initialOffloadTab() -> OffloadHubView.Tab {
+        Snapshotter.argument("--sidebar") == "offload" ? .archive : .links
+    }
     @State private var selectedRuleID: String?
 
-    /// The reclaimable-by-tier gauge belongs to the clean-up screens; the map and links have their own headers.
+    /// The reclaimable-by-tier gauge belongs to the clean-up screens; the map and external-drive hub have their own headers.
     private var showsCleanHeader: Bool {
         switch sidebar ?? .map {
-        case .map, .links: false
+        case .map, .offload, .offloaded: false
         default: true
         }
     }
@@ -58,14 +61,12 @@ struct ContentView: View {
                 switch sidebar ?? .map {
                 case .map:
                     MapView()
-                case .links:
-                    LinksView()
                 case .history:
                     HistoryView()
                 case .projects:
                     ProjectsView()
                 case .offload:
-                    OffloadView()
+                    OffloadHubView(tab: $offloadTab)
                 case .offloaded:
                     OffloadedView()
                 case .all:
@@ -74,7 +75,7 @@ struct ContentView: View {
                     RulesBrowser(category: c, selectedRuleID: $selectedRuleID)
                 }
             }
-            .toolbar { MainToolbar() }
+            .toolbar { MainToolbar(sidebar: sidebar ?? .map) }
             .sheet(isPresented: Binding(get: { model.offloadSession != nil },
                                         set: { if !$0 { model.dismissOffload() } })) {
                 OffloadSheet().environment(model).interactiveDismissDisabled(model.offloadSession?.isRunning ?? false)
@@ -82,6 +83,10 @@ struct ContentView: View {
             .sheet(isPresented: Binding(get: { model.restoreSession != nil },
                                         set: { if !$0 { model.dismissRestore() } })) {
                 RestoreSheet().environment(model).interactiveDismissDisabled(model.restoreSession?.isRunning ?? false)
+            }
+            .sheet(isPresented: Binding(get: { model.links.run != nil },
+                                        set: { if !$0 { model.links.dismissRun() } })) {
+                LinkRunSheet().environment(model).interactiveDismissDisabled(model.links.run?.isRunning ?? false)
             }
         }
         .sheet(isPresented: Binding(get: { model.cleanSession != nil },
@@ -99,39 +104,90 @@ struct ContentView: View {
 
 struct MainToolbar: ToolbarContent {
     @Environment(GroundControlModel.self) private var model
+    let sidebar: SidebarSelection
+
+    private var showsCleanActions: Bool {
+        switch sidebar {
+        case .all, .category, .history: true
+        case .map, .projects, .offload, .offloaded: false
+        }
+    }
 
     var body: some ToolbarContent {
         ToolbarItem(placement: .navigation) {
-            if model.isScanning {
-                Button { model.cancelScan() } label: {
-                    Label("Stop Scan", systemImage: "stop.circle")
+            switch sidebar {
+            case .map:
+                if model.atlas.isScanning {
+                    Button { model.atlas.cancelScan() } label: {
+                        Label("Stop Mapping", systemImage: "stop.circle")
+                    }
+                    .help("Stop mapping")
+                } else {
+                    Button { model.atlas.startScan() } label: {
+                        Label("Map Again", systemImage: "arrow.clockwise")
+                    }
+                    .help("Map this folder again (⌘R)")
                 }
-                .help("Stop scanning")
-            } else {
-                Button { model.startScanAll() } label: {
-                    Label("Rescan", systemImage: "arrow.clockwise")
+            case .projects:
+                Button { model.startProjectScan() } label: {
+                    Label("Rescan Projects", systemImage: "arrow.clockwise")
                 }
-                .help("Rescan everything (⌘R)")
+                .disabled({ if case .scanning = model.projectScanState { return true }; return false }())
+                .help("Rescan projects (⌘R)")
+            case .offload, .offloaded:
+                Button {
+                    Task {
+                        await model.refreshAllOffloads()
+                        await model.scanOffloadCandidates()
+                    }
+                } label: {
+                    Label("Recheck Drives", systemImage: "arrow.clockwise")
+                }
+                .disabled(model.links.isComparing)
+                .help("Recheck external drives and offload status (⌘R)")
+            case .history:
+                Button {
+                    model.reloadHistory()
+                    model.refreshDisk()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .help("Reload clean history (⌘R)")
+            case .all, .category:
+                if model.isScanning {
+                    Button { model.cancelScan() } label: {
+                        Label("Stop Scan", systemImage: "stop.circle")
+                    }
+                    .help("Stop scanning")
+                } else {
+                    Button { model.startScanAll() } label: {
+                        Label("Rescan", systemImage: "arrow.clockwise")
+                    }
+                    .help("Rescan everything (⌘R)")
+                }
             }
         }
         ToolbarItemGroup(placement: .primaryAction) {
-            Button {
-                Task { await model.quickClean() }
-            } label: {
-                Label("Quick Clean", systemImage: "sparkles")
-            }
-            .help("Select every safe item (\(ByteFormat.string(model.safeReclaimable))) and review (⇧⌘K)")
-            .disabled(model.safeReclaimable == 0 || model.isScanning)
-
             let plan = model.plan
-            Button {
-                Task { await model.review() }
-            } label: {
-                Text(plan.isEmpty ? "Review…" : "Review \(selectionSummary(plan))…")
+            if showsCleanActions {
+                Button {
+                    Task { await model.quickClean() }
+                } label: {
+                    Label("Quick Clean", systemImage: "sparkles")
+                }
+                .help("Select every safe item (\(ByteFormat.string(model.safeReclaimable))) and review (⇧⌘K)")
+                .disabled(model.safeReclaimable == 0 || model.isScanning)
             }
-            .buttonStyle(.glassProminent)
-            .help("Review the selected items before anything is removed (⌘↩)")
-            .disabled(plan.isEmpty)
+            if showsCleanActions || !plan.isEmpty {
+                Button {
+                    Task { await model.review() }
+                } label: {
+                    Text(plan.isEmpty ? "Review…" : "Review \(selectionSummary(plan))…")
+                }
+                .prominentActionButtonStyle()
+                .help("Review the selected items before anything is removed (⌘↩)")
+                .disabled(plan.isEmpty)
+            }
         }
     }
 
@@ -180,5 +236,17 @@ struct FullDiskAccessBanner: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(.orange.opacity(0.10))
+    }
+}
+
+extension View {
+    /// Uses macOS 26's Liquid Glass prominent style when available, falling back to `.borderedProminent` on macOS 15.
+    @ViewBuilder
+    func prominentActionButtonStyle() -> some View {
+        if #available(macOS 26, *) {
+            buttonStyle(.glassProminent)
+        } else {
+            buttonStyle(.borderedProminent)
+        }
     }
 }

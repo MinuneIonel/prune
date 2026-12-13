@@ -160,8 +160,11 @@ enum Snapshotter {
     /// Asks the window server for this app's own window (works without screen-recording permission for
     /// one's own windows). The API is hidden from the macOS 26 SDK, so it's looked up at runtime.
     static func windowServerSnapshot(_ window: NSWindow) -> Data? {
-        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW),
-              let sym = dlsym(handle, "CGWindowListCreateImage") else { return nil }
+        guard let handle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_NOW) else {
+            return nil
+        }
+        defer { dlclose(handle) }
+        guard let sym = dlsym(handle, "CGWindowListCreateImage") else { return nil }
         let create = unsafeBitCast(sym, to: CreateImage.self)
         // kCGWindowListOptionIncludingWindow = 1 << 3, kCGWindowImageBoundsIgnoreFraming = 1 << 0
         guard let image = create(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue() else { return nil }

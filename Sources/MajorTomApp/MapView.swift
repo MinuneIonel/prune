@@ -138,6 +138,8 @@ struct SunburstView: View {
                 .gesture(SpatialTapGesture().onEnded { tap in
                     if let node = SunburstLayout.hit(tap.location, in: geo.size, arcs: arcs)?.node { zoom(node) }
                 })
+                .accessibilityElement()
+                .accessibilityLabel("Space map of \(focus.name), \(ByteFormat.string(focus.size))")
 
                 let g = SunburstLayout.Geometry(geo.size)
                 Button(action: zoomOut) {
@@ -162,10 +164,9 @@ struct SunburstView: View {
                 .buttonStyle(.plain)
                 .disabled(!canZoomOut)
                 .help(canZoomOut ? "Back out one folder" : "")
+                .accessibilityLabel(canZoomOut ? "Zoom out of \(focus.name)" : "\(focus.name), \(ByteFormat.string(focus.size))")
             }
         }
-        .accessibilityElement()
-        .accessibilityLabel("Space map of \(focus.name), \(ByteFormat.string(focus.size))")
     }
 
     private func smallerBytes(_ arc: SunburstArc) -> Int64 {
@@ -187,6 +188,20 @@ struct MapView: View {
         VStack(spacing: 0) {
             header
             Divider()
+            if let message = atlas.message, atlas.map != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(message).font(.callout)
+                    Spacer()
+                    Button { atlas.clearMessage() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                        .help("Dismiss")
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.orange.opacity(0.10))
+                Divider()
+            }
             if let focus = atlas.focus, let map = atlas.map {
                 HStack(spacing: 0) {
                     SunburstView(focus: focus, hoverPath: $hoverPath, zoom: { atlas.zoom(to: $0) },
@@ -236,7 +251,7 @@ struct MapView: View {
                 Text("Mapping… \(ByteFormat.string(atlas.progress?.bytes ?? 0))").monospacedDigit().foregroundStyle(.secondary)
                 Button("Stop") { atlas.cancelScan() }
             } else {
-                Text("\(ByteFormat.string(model.disk.freeBytes)) free of \(ByteFormat.string(model.disk.totalBytes))")
+                Text("\(ByteFormat.string(atlas.volumeDisk.freeBytes)) free of \(ByteFormat.string(atlas.volumeDisk.totalBytes))")
                     .monospacedDigit().foregroundStyle(.secondary)
                 if let map = atlas.map {
                     Text("· \(map.fileCount.formatted()) files in \(map.duration, format: .number.precision(.fractionLength(1))) s")
@@ -343,43 +358,52 @@ struct MapView: View {
     }
 
     private func origins(_ map: SpaceMap) -> some View {
-        List {
-            ForEach(map.origins.prefix(40)) { total in
-                DisclosureGroup {
-                    ForEach(total.largest, id: \.path) { file in
-                        Button {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: file.path)])
-                        } label: {
-                            HStack {
-                                Text(URL(filePath: file.path).lastPathComponent).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                Text(ByteFormat.string(file.bytes)).monospacedDigit().foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            if atlas.breadcrumbs.count > 1 {
+                Text("Origins across \(rootTitle(map.root))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+            }
+            List {
+                ForEach(map.origins.prefix(40)) { total in
+                    DisclosureGroup {
+                        ForEach(total.largest, id: \.path) { file in
+                            Button {
+                                NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: file.path)])
+                            } label: {
+                                HStack {
+                                    Text(URL(filePath: file.path).lastPathComponent).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    Text(ByteFormat.string(file.bytes)).monospacedDigit().foregroundStyle(.secondary)
+                                }
+                                .font(.callout)
+                                .contentShape(Rectangle())
                             }
-                            .font(.callout)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.plain)
+                            .help("Show in Finder")
                         }
-                        .buttonStyle(.plain)
-                        .help("Show in Finder")
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: total.origin.symbol).foregroundStyle(.secondary).frame(width: 18)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(total.origin.name).lineLimit(1)
-                            Text("\(total.fileCount.formatted()) file\(total.fileCount == 1 ? "" : "s")")
-                                .font(.caption).foregroundStyle(.secondary)
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: total.origin.symbol).foregroundStyle(.secondary).frame(width: 18)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(total.origin.name).lineLimit(1)
+                                Text("\(total.fileCount.formatted()) file\(total.fileCount == 1 ? "" : "s")")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(ByteFormat.string(total.bytes)).monospacedDigit().foregroundStyle(.secondary)
                         }
-                        Spacer()
-                        Text(ByteFormat.string(total.bytes)).monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
             }
-        }
-        .listStyle(.plain)
-        .scrollContentBackground(.hidden)
-        .overlay {
-            if map.origins.isEmpty {
-                Text("Nothing here carries a recognisable source.").foregroundStyle(.secondary)
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .overlay {
+                if map.origins.isEmpty {
+                    Text("Nothing here carries a recognisable source.").foregroundStyle(.secondary)
+                }
             }
         }
     }

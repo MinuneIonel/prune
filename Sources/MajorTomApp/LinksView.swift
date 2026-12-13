@@ -43,7 +43,21 @@ struct LinksView: View {
     private var links: LinksModel { model.links }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if let message = links.message {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                    Text(message).font(.callout)
+                    Spacer()
+                    Button { links.clearMessage() } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.borderless)
+                        .help("Dismiss")
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(.orange.opacity(0.10))
+                Divider()
+            }
             if let link = links.selectedLink {
                 VStack(spacing: 0) {
                     if links.links.count > 1 { linkPicker }
@@ -57,15 +71,12 @@ struct LinksView: View {
                     Text("Pick a folder you work in and the folder on an external drive that holds its copy. Prune then shows what is backed up, copies what isn't, and points out what you haven't touched in a while and could take off this Mac.")
                         .frame(maxWidth: 460)
                 } actions: {
-                    Button("Link a Folder…") { adding = true }.buttonStyle(.borderedProminent)
+                    Button("Link a Folder…") { adding = true }.prominentActionButtonStyle()
                 }
             }
         }
         .task { await links.compareAll() }
         .sheet(isPresented: $adding) { AddLinkSheet().environment(model) }
-        .sheet(isPresented: Binding(get: { links.run != nil }, set: { if !$0 { links.dismissRun() } })) {
-            LinkRunSheet().environment(model).interactiveDismissDisabled(links.run?.isRunning ?? false)
-        }
         .confirmationDialog("Stop linking “\(removing?.name ?? "")”?",
                             isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
                             presenting: removing) { link in
@@ -81,7 +92,7 @@ struct LinksView: View {
                 ForEach(links.links) { link in
                     Button { links.select(link) } label: {
                         HStack(spacing: 6) {
-                            Circle().fill(link.destinationConnected ? Color.green : Color.secondary.opacity(0.5))
+                            Circle().fill(links.isDestinationConnected(link) ? Color.green : Color.secondary.opacity(0.5))
                                 .frame(width: 7, height: 7)
                             Text(link.name)
                         }
@@ -105,9 +116,10 @@ private struct LinkDetail: View {
     let report: LinkReport?
     let addLink: () -> Void
     let remove: () -> Void
+    @State private var inspecting: LinkEntry?
 
     private var links: LinksModel { model.links }
-    private var connected: Bool { report?.destinationConnected ?? link.destinationConnected }
+    private var connected: Bool { report?.destinationConnected ?? links.isDestinationConnected(link) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -123,6 +135,9 @@ private struct LinkDetail: View {
                                        systemImage: "folder",
                                        description: Text(short(link.source)))
             }
+        }
+        .sheet(item: $inspecting) { entry in
+            LinkEntryDiffSheet(link: link, entry: entry, connected: connected).environment(model)
         }
     }
 
@@ -184,9 +199,15 @@ private struct LinkDetail: View {
                 }
                 .font(.callout)
                 if !connected {
-                    Label(report.comparedAt.map { "The backup drive isn't connected. Showing what was true when they were last compared, \($0.formatted(.relative(presentation: .named)))." }
-                          ?? "The backup drive isn't connected, so nothing can be compared yet.",
-                          systemImage: "externaldrive.badge.xmark")
+                    let check = links.destinationCheck(link)
+                    let reason = if case .notNetwork = check {
+                        check.message
+                    } else if let at = report.comparedAt {
+                        "The backup drive isn't connected. Showing what was true when they were last compared, \(at.formatted(.relative(presentation: .named)))."
+                    } else {
+                        "The backup drive isn't connected, so nothing can be compared yet."
+                    }
+                    Label(reason, systemImage: "externaldrive.badge.xmark")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -234,7 +255,7 @@ private struct LinkDetail: View {
     private func table(_ report: LinkReport) -> some View {
         List {
             ForEach(report.entries) { entry in
-                LinkEntryRow(link: link, entry: entry, connected: connected)
+                LinkEntryRow(link: link, entry: entry, connected: connected, inspect: { inspecting = entry })
             }
         }
         .listStyle(.inset)
@@ -246,6 +267,7 @@ private struct LinkEntryRow: View {
     let link: FolderLink
     let entry: LinkEntry
     let connected: Bool
+    let inspect: () -> Void
 
     var body: some View {
         let links = model.links
@@ -269,6 +291,15 @@ private struct LinkEntryRow: View {
                 Button("Bring Back") { links.reviewBringBack(link, entry: entry) }
                     .controlSize(.small)
                     .disabled(!connected)
+            } else if entry.state == .conflict {
+                Button("Inspect…", action: inspect)
+                    .controlSize(.small)
+                    .help("Inspect files that differ between this Mac and the backup")
+            } else if (entry.state == .partial || entry.state == .notBackedUp), entry.pendingCount > 0 {
+                Button("Back Up") { links.reviewBackUp(link, entry: entry) }
+                    .controlSize(.small)
+                    .disabled(!connected)
+                    .help("Back up only “\(entry.name)” (\(ByteFormat.string(entry.pendingBytes)))")
             }
             Label(entry.remembered && entry.state == .backedUp ? "Backed up (last check)" : entry.state.title,
                   systemImage: entry.state.symbol)
@@ -282,9 +313,23 @@ private struct LinkEntryRow: View {
         }
         .padding(.vertical, 3)
         .contextMenu {
-            Button("Show in Finder") {
-                let base = entry.state == .offloaded ? link.destinationURL : link.sourceURL
-                NSWorkspace.shared.activateFileViewerSelecting([base.appending(path: entry.name)])
+            Button("Inspect Differences…", action: inspect)
+            if (entry.state == .partial || entry.state == .notBackedUp), entry.pendingCount > 0, connected {
+                Button("Back Up This Item…") { links.reviewBackUp(link, entry: entry) }
+            }
+            if entry.state == .offloaded, connected {
+                Button("Bring Back…") { links.reviewBringBack(link, entry: entry) }
+            }
+            Divider()
+            if entry.state != .offloaded {
+                Button("Show Local in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([link.sourceURL.appending(path: entry.name)])
+                }
+            }
+            if connected, entry.state != .notBackedUp {
+                Button("Show Backup in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([link.destinationURL.appending(path: entry.name)])
+                }
             }
         }
     }
@@ -412,7 +457,7 @@ private struct AddLinkSheet: View {
 }
 
 /// Confirm → progress → result for a backup, an offload or a bring-back.
-private struct LinkRunSheet: View {
+struct LinkRunSheet: View {
     @Environment(GroundControlModel.self) private var model
 
     var body: some View {
@@ -450,9 +495,9 @@ private struct LinkRunSheet: View {
             case .offload:
                 ForEach(run.entries ?? [], id: \.self) { Label($0, systemImage: "folder").lineLimit(1) }
                 Divider()
-                point("checkmark.shield", model.links.thoroughVerification
+                point("checkmark.shield", model.links.checksumCapBytes == .max
                       ? "Every byte of every file is compared with its backup copy first."
-                      : "Every file is compared with its backup copy first: size, date and content (large files by a sample of their content).")
+                      : "Every file is compared with its backup copy first: SHA-256 up to \(ByteFormat.string(model.links.checksumCapBytes)), size + first/last 4 MiB above (configured in Settings → External).")
                 point("trash", "Then the local copy moves to the Trash. The space is freed when you empty it; until then you can put it back.")
                 point("xmark.shield", "If a single file doesn't match, that whole item stays where it is.")
             case .bringBack:
@@ -515,6 +560,120 @@ private struct LinkRunSheet: View {
         HStack {
             Spacer()
             Button("Done") { model.links.dismissRun() }.keyboardShortcut(.defaultAction)
+        }
+    }
+}
+
+/// Per-file comparison inspector for a single top-level item in a linked folder (conflicts, missing, changed, backup-only).
+private struct LinkEntryDiffSheet: View {
+    @Environment(GroundControlModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    let link: FolderLink
+    let entry: LinkEntry
+    let connected: Bool
+    @State private var diffs: [FileDiff]?
+    @State private var showBackedUp = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(entry.name).font(.title2.weight(.semibold))
+                    Text("\(link.name) · \(connected ? "compared live" : "backup drive disconnected")")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("Show backed-up files", isOn: $showBackedUp)
+                    .toggleStyle(.checkbox)
+                    .font(.callout)
+            }
+            Divider()
+            if let diffs {
+                let shown = showBackedUp ? diffs : diffs.filter { $0.status != .backedUp }
+                if shown.isEmpty {
+                    ContentUnavailableView(
+                        diffs.isEmpty ? "No files found" : "Every file matches the backup",
+                        systemImage: "checkmark.circle",
+                        description: Text(diffs.isEmpty ? "Nothing to compare." : "Turn on “Show backed-up files” to list all \(diffs.count) files.")
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                } else {
+                    List(shown, id: \.relativePath) { file in
+                        HStack(spacing: 10) {
+                            Image(systemName: symbol(for: file.status))
+                                .foregroundStyle(color(for: file.status))
+                                .frame(width: 16)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(file.relativePath).lineLimit(1).truncationMode(.middle)
+                                Text(label(for: file.status)).font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            Text(ByteFormat.string(file.bytes)).monospacedDigit().foregroundStyle(.secondary)
+                            if file.status != .backupOnly {
+                                Button("Local") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([link.sourceURL.appending(path: file.relativePath)])
+                                }
+                                .controlSize(.small)
+                                .help("Reveal local copy in Finder")
+                            }
+                            if connected, file.status != .missing {
+                                Button("Backup") {
+                                    NSWorkspace.shared.activateFileViewerSelecting([link.destinationURL.appending(path: file.relativePath)])
+                                }
+                                .controlSize(.small)
+                                .help("Reveal backup copy in Finder")
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .listStyle(.inset)
+                    .frame(minHeight: 240, maxHeight: 360)
+                }
+            } else {
+                ProgressView("Comparing files…")
+                    .frame(maxWidth: .infinity, minHeight: 220)
+            }
+            HStack {
+                if entry.conflictCount > 0 {
+                    Text("Conflicts are newer on the backup — compare in Finder before copying over either side.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 640)
+        .task { diffs = await model.links.diff(for: link, entry: entry) }
+    }
+
+    private func label(for status: FileBackupStatus) -> String {
+        switch status {
+        case .backedUp: "Backed up"
+        case .missing: "Not on backup yet"
+        case .changed: "Newer or different locally"
+        case .conflict: "Newer on backup (conflict)"
+        case .backupOnly: "On backup only"
+        }
+    }
+
+    private func symbol(for status: FileBackupStatus) -> String {
+        switch status {
+        case .backedUp: "checkmark.circle.fill"
+        case .missing: "circle.dashed"
+        case .changed: "arrow.triangle.2.circlepath"
+        case .conflict: "exclamationmark.triangle.fill"
+        case .backupOnly: "externaldrive.fill"
+        }
+    }
+
+    private func color(for status: FileBackupStatus) -> Color {
+        switch status {
+        case .backedUp: .green
+        case .missing: .red
+        case .changed: .orange
+        case .conflict: .purple
+        case .backupOnly: .blue
         }
     }
 }

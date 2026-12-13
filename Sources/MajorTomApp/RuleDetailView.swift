@@ -305,7 +305,7 @@ private struct ItemTable: View {
                 if items.isEmpty, model.results[rule.id] != nil, !model.scanningRuleIDs.contains(rule.id) {
                     ContentUnavailableView("Nothing to clean here",
                                            systemImage: "checkmark.seal",
-                                           description: Text("Ground Control reports all clear for this rule."))
+                                           description: Text("Prune reports all clear for this rule."))
                 } else if items.isEmpty, model.scanningRuleIDs.contains(rule.id) || model.results[rule.id] == nil {
                     ProgressView("Scanning…")
                 }

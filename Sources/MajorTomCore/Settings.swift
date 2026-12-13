@@ -35,7 +35,7 @@ public struct Settings: Codable, Sendable, Equatable {
     public var offloadDestination: String?
     /// Bundle-ID prefixes of apps the user builds themselves: their Library folders are never called orphaned.
     /// (Folders named after projects under the project roots are recognised automatically as well.)
-    public var ownBundleIDPrefixes: [String] = ["uk.co.tom-jordan."]
+    public var ownBundleIDPrefixes: [String] = []
     /// Offloaded files up to this size (MB) are re-read from the NAS and compared by SHA-256; bigger ones by size
     /// plus a hash of their first and last 4 MiB (M6).
     public var offloadChecksumCapMB: Int = 1024
@@ -66,7 +66,8 @@ public struct Settings: Codable, Sendable, Equatable {
         launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? d.launchAtLogin
         offloadDestination = try c.decodeIfPresent(String.self, forKey: .offloadDestination)
             ?? (fileVersion < 2 ? Settings.legacyOffloadDestination : nil)
-        ownBundleIDPrefixes = try c.decodeIfPresent([String].self, forKey: .ownBundleIDPrefixes) ?? d.ownBundleIDPrefixes
+        ownBundleIDPrefixes = try c.decodeIfPresent([String].self, forKey: .ownBundleIDPrefixes)
+            ?? (fileVersion < 2 ? ["uk.co.tom-jordan."] : d.ownBundleIDPrefixes)
         offloadChecksumCapMB = try c.decodeIfPresent(Int.self, forKey: .offloadChecksumCapMB) ?? d.offloadChecksumCapMB
         largeFileThresholdMB = try c.decodeIfPresent(Int.self, forKey: .largeFileThresholdMB) ?? d.largeFileThresholdMB
         oldFileDays = try c.decodeIfPresent(Int.self, forKey: .oldFileDays) ?? d.oldFileDays

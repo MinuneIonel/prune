@@ -10,12 +10,12 @@ struct HistoryView: View {
         Group {
             if model.history.isEmpty {
                 ContentUnavailableView("No cleans yet", systemImage: "antenna.radiowaves.left.and.right",
-                                       description: Text("Ground Control has nothing to report. Every clean you run is logged here."))
+                                       description: Text("Prune has nothing to report yet. Every clean you run is logged here."))
             } else {
                 List {
                     Section {
                         ForEach(model.history) { entry in
-                            HistoryRow(entry: entry, ruleTitle: { model.rule(id: $0)?.title ?? $0 })
+                            HistoryRow(entry: entry, ruleTitle: { model.historyRuleTitle(for: $0) })
                         }
                     } header: {
                         HStack {

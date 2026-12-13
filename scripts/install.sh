@@ -46,7 +46,7 @@ if (( ! DRY_RUN )) && [[ ! -d "$SOURCE" ]]; then
 fi
 
 # Refuse to replace a copy that is running (quit it from its menu bar item first).
-if pgrep -f "^$TARGET/Contents/MacOS/" >/dev/null 2>&1; then
+if ps -axo command= | grep -Fq "$TARGET/Contents/MacOS/"; then
   echo "Prune is running from $TARGET — quit it first (menu bar icon → Quit)." >&2
   exit 1
 fi
@@ -71,4 +71,4 @@ if (( DRY_RUN )); then print "Dry run: nothing was changed. Would install $TARGE
 print "Installed $TARGET"
 print "Command line tool: $OUT/majortom (copy it onto your PATH if you want it, e.g. ~/.local/bin)."
 print "First run: open it, grant Full Disk Access in System Settings → Privacy & Security if you want the Trash and"
-print "app Containers measured, and check Settings → Projects / NAS."
+print "app Containers measured, and check Settings → Projects / External."

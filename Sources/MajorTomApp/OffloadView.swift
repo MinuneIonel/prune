@@ -3,7 +3,51 @@ import GroundControl
 import MajorTomCore
 import SwiftUI
 
-/// Is the NAS there? Shown on top of both offload views.
+/// Unified external-drive offload hub: live Linked Folders mirrors alongside one-off Projects & Archives snapshots.
+struct OffloadHubView: View {
+    enum Tab: String, CaseIterable, Identifiable {
+        case links = "Linked Folders"
+        case archive = "Projects & Archives"
+        var id: String { rawValue }
+    }
+
+    @Environment(GroundControlModel.self) private var model
+    @Environment(\.openSettings) private var openSettings
+    @Binding var tab: Tab
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Picker("Offload mode", selection: $tab) {
+                    ForEach(Tab.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                Spacer()
+                Text(tab == .links
+                     ? "Live 1:1 mirrors on an external drive — back up, offload, bring back."
+                     : "Verified .tar archives for stale projects, Xcode archives and cold files.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Button("External Settings…") { openSettings() }
+                    .controlSize(.small)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            Divider()
+            switch tab {
+            case .links:
+                LinksView()
+            case .archive:
+                OffloadView()
+            }
+        }
+    }
+}
+
+/// Is the external drive there? Shown on top of the Archive offload & Offloaded views.
 struct DestinationBanner: View {
     @Environment(GroundControlModel.self) private var model
     @Environment(\.openSettings) private var openSettings
@@ -58,7 +102,7 @@ struct OffloadView: View {
                     Text("Offloading copies stale projects, Xcode archives and cold files to a folder on an external drive, verifies the copy, and only then moves the original to the Trash. Plug the drive in, then choose a folder on it. A network share works too.")
                 } actions: {
                     Button("Choose Destination Folder…") { FolderPickers.chooseNASFolder(model) }
-                        .buttonStyle(.glassProminent)
+                        .prominentActionButtonStyle()
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -146,7 +190,7 @@ private struct OffloadHeader: View {
             } label: {
                 Text(checked.isEmpty ? "Offload…" : "Offload \(checked.count) (\(ByteFormat.string(bytes)))…")
             }
-            .buttonStyle(.glassProminent)
+            .prominentActionButtonStyle()
             .disabled(checked.isEmpty || model.offloadSession != nil)
         }
         .font(.callout)
@@ -208,15 +252,20 @@ private struct CandidateRow: View {
     }
 }
 
-/// Everything offloaded: where it is on the NAS, what happened to the original, restore.
+/// Everything offloaded to external drives: both live Linked Folder offloads and verified Archived copies.
 struct OffloadedView: View {
     @Environment(GroundControlModel.self) private var model
     @State private var confirmRemovePartials = false
 
     var body: some View {
+        let linkedOffloads = model.links.offloadedItems
+        let hasArchives = !model.offloadRecords.isEmpty
+        let hasLinked = !linkedOffloads.isEmpty
         VStack(spacing: 0) {
-            DestinationBanner()
-            Divider()
+            if model.offloadDestination != nil || hasArchives {
+                DestinationBanner()
+                Divider()
+            }
             if !model.incompleteCopies.isEmpty {
                 HStack(spacing: 10) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
@@ -238,20 +287,47 @@ struct OffloadedView: View {
             if let message = model.offloadMessage {
                 Text(message).font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
             }
-            List(model.offloadRecords) { record in
-                OffloadedRow(record: record, reachable: model.reachableOffloads.contains(record.id))
+            List {
+                if hasLinked {
+                    Section {
+                        ForEach(linkedOffloads) { item in
+                            OffloadedLinkRow(item: item)
+                        }
+                    } header: {
+                        HStack {
+                            Text("Linked folders (on backup only)")
+                            Spacer()
+                            Text(ByteFormat.string(linkedOffloads.reduce(0) { $0 + $1.entry.backupOnlyBytes }))
+                                .monospacedDigit()
+                        }
+                    }
+                }
+                if hasArchives {
+                    Section {
+                        ForEach(model.offloadRecords) { record in
+                            OffloadedRow(record: record, reachable: model.reachableOffloads.contains(record.id))
+                        }
+                    } header: {
+                        HStack {
+                            Text("Archived copies")
+                            Spacer()
+                            Text(ByteFormat.string(model.offloadRecords.reduce(0) { $0 + $1.manifest.payloadBytes }))
+                                .monospacedDigit()
+                        }
+                    }
+                }
             }
             .listStyle(.inset)
             .overlay {
-                if model.offloadRecords.isEmpty {
+                if !hasLinked && !hasArchives {
                     ContentUnavailableView("Nothing offloaded yet", systemImage: "externaldrive",
-                                           description: Text("Things you offload to the external drive show up here, ready to restore."))
+                                           description: Text("Items you offload from Linked Folders or Projects & Archives show up here, ready to bring back."))
                 }
             }
         }
         .task {
             await Task.yield()
-            await model.refreshDestinationNow()
+            await model.refreshAllOffloads()
         }
         .confirmationDialog("Remove the incomplete copies from the external drive?", isPresented: $confirmRemovePartials) {
             Button("Remove \(model.incompleteCopies.count) Incomplete Cop\(model.incompleteCopies.count == 1 ? "y" : "ies")", role: .destructive) {
@@ -260,6 +336,53 @@ struct OffloadedView: View {
         } message: {
             Text(model.incompleteCopies.map { $0.path }.joined(separator: "\n"))
         }
+    }
+}
+
+private struct OffloadedLinkRow: View {
+    @Environment(GroundControlModel.self) private var model
+    let item: OffloadedLinkItem
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: item.entry.isDirectory ? "folder.fill" : item.entry.kind.symbol)
+                .font(.title3)
+                .foregroundStyle(item.entry.kind.color)
+                .frame(width: 24)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(item.entry.name).fontWeight(.medium)
+                    Text("linked folder · \(item.link.name)").font(.caption).foregroundStyle(.secondary)
+                }
+                Text("Working folder: \(item.link.source.replacingOccurrences(of: model.environment.context.home.path, with: "~"))")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Text("On external drive: \(item.link.destination)/\(item.entry.name)")
+                    .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                Text("\(item.entry.backupOnlyCount) file\(item.entry.backupOnlyCount == 1 ? "" : "s") on the backup, none on this Mac")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 6) {
+                Text(ByteFormat.string(item.entry.backupOnlyBytes)).monospacedDigit()
+                HStack(spacing: 6) {
+                    Button("Bring Back") {
+                        model.links.reviewBringBack(item.link, entry: item.entry)
+                    }
+                    Button {
+                        NSWorkspace.shared.activateFileViewerSelecting([item.link.destinationURL.appending(path: item.entry.name)])
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .help("Show on Drive")
+                }
+                .controlSize(.small)
+                .disabled(!item.connected || model.links.run != nil)
+                if !item.connected {
+                    Text("Drive not connected").font(.caption).foregroundStyle(.orange)
+                }
+            }
+        }
+        .padding(.vertical, 4)
     }
 }
 

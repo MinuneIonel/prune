@@ -71,16 +71,21 @@ public struct LiveVolumeProbe: VolumeProbe {
 /// volume. Can pretend to be unmounted, report a chosen amount of free space, or "unmount" after a number of checks.
 public final class FakeVolumeProbe: VolumeProbe, @unchecked Sendable {
     private let lock = NSLock()
-    public let root: URL
+    public let roots: [URL]
+    public var root: URL { roots[0] }
     private var _mounted: Bool
     private var _available: Int64?
     private var _checks = 0
     private var _unmountAfterChecks: Int?
 
-    public init(root: URL, mounted: Bool = true, availableBytes: Int64? = nil) {
-        self.root = root.standardizedFileURL
+    public init(roots: [URL], mounted: Bool = true, availableBytes: Int64? = nil) {
+        self.roots = roots.map(\.standardizedFileURL)
         _mounted = mounted
         _available = availableBytes
+    }
+
+    public convenience init(root: URL, mounted: Bool = true, availableBytes: Int64? = nil) {
+        self.init(roots: [root], mounted: mounted, availableBytes: availableBytes)
     }
 
     public var mounted: Bool {
@@ -100,15 +105,17 @@ public final class FakeVolumeProbe: VolumeProbe, @unchecked Sendable {
 
     public func status(of url: URL) -> VolumeStatus? {
         let path = url.standardizedFileURL.path(percentEncoded: false)
-        let rootPath = root.path(percentEncoded: false)
         let state: (Bool, Int64?) = lock.withLock {
             _checks += 1
             if let n = _unmountAfterChecks, _checks > n { _mounted = false }
             return (_mounted, _available)
         }
         guard FileManager.default.fileExists(atPath: path) else { return nil }
-        let inside = path == rootPath || path.hasPrefix(rootPath.hasSuffix("/") ? rootPath : rootPath + "/")
-        guard state.0, inside else {
+        let matchedRoot = roots.map { clean($0.path(percentEncoded: false)) }.first { rootPath in
+            let cleanPath = clean(path)
+            return cleanPath == rootPath || cleanPath.hasPrefix(rootPath + "/")
+        }
+        guard state.0, let rootPath = matchedRoot else {
             // What an unmounted /Volumes/<share> looks like: a plain folder on the internal disk.
             return VolumeStatus(mountPoint: "/System/Volumes/Data", fileSystem: "apfs", mountedFrom: "/dev/disk3s5",
                                 isExternal: false, isReadOnly: false, availableBytes: VolumeInfo.availableBytes(at: url) ?? 0,
@@ -161,6 +168,28 @@ public enum DestinationCheck: Sendable, Equatable {
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: path, isDirectory: &isDir), isDir.boolValue,
               let status = probe.status(of: destination) else { return .missing(path) }
+        guard status.isExternal, status.mountPoint != "/" else { return .notNetwork(path, status) }
+        if status.isReadOnly { return .readOnly(status) }
+        return .ready(status)
+    }
+
+    /// Checks a backup folder that may not exist yet on a mounted drive (e.g. `/Volumes/Drive/Backup` before the
+    /// first sync). Verifies via `probe` that either the folder or its mounted volume anchor is a real external drive
+    /// or network share — never a stale directory left behind on the internal disk.
+    public static func checkFolderOrAnchor(_ destination: URL, probe: any VolumeProbe) -> DestinationCheck {
+        let std = destination.standardizedFileURL
+        let path = clean(std.path(percentEncoded: false))
+        if FS.isDirectory(std) {
+            return check(std, probe: probe)
+        }
+        let parts = path.split(separator: "/").map(String.init)
+        let anchor: URL
+        if parts.count >= 2, parts[0] == "Volumes" {
+            anchor = URL(filePath: "/Volumes/" + parts[1], directoryHint: .isDirectory)
+        } else {
+            anchor = std.deletingLastPathComponent()
+        }
+        guard FS.isDirectory(anchor), let status = probe.status(of: anchor) else { return .missing(path) }
         guard status.isExternal, status.mountPoint != "/" else { return .notNetwork(path, status) }
         if status.isReadOnly { return .readOnly(status) }
         return .ready(status)
