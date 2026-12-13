@@ -8,7 +8,7 @@ ROOT="$PWD"
 OUT="${OUT_DIR:-$ROOT/build}"
 mkdir -p "$OUT"
 APP="$OUT/Prune.app"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(date +%Y%m%d%H%M)}"
 # Notifications, privacy grants and the login item are keyed to the bundle id; override it if you like.
 BUNDLE_ID="${BUNDLE_ID:-studio.prune.app}"
