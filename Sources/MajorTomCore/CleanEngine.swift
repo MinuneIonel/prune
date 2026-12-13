@@ -115,16 +115,17 @@ public struct CleanEngine: Sendable {
             let fresh = await rule.resolveItems(context).items
             let bases = rule.baseDirectories(context)
             for itemID in request.itemIDs {
+                let sizeKey = "\(rule.id)::\(itemID)"
                 guard let item = fresh.first(where: { $0.id == itemID }) else {
                     record(CleanOutcome(ruleID: rule.id, itemID: itemID, displayName: itemID, path: nil,
-                                        method: .reportOnly, estimatedBytes: sizes[itemID],
+                                        method: .reportOnly, estimatedBytes: sizes[sizeKey] ?? sizes[itemID],
                                         status: .skipped("not produced by the rule's resolver (gone, or never matched)")))
                     continue
                 }
                 let method = rule.method(for: item)
                 var outcome = CleanOutcome(ruleID: rule.id, itemID: item.id, displayName: item.displayName,
                                            path: item.path?.path, method: method,
-                                           estimatedBytes: sizes[itemID] ?? item.size, status: .wouldClean)
+                                           estimatedBytes: sizes[sizeKey] ?? sizes[itemID] ?? item.size, status: .wouldClean)
                 outcome.status = await perform(item: item, method: method, bases: bases, trashOnly: rule.isTrashOnly,
                                                execute: execute)
                 record(outcome)

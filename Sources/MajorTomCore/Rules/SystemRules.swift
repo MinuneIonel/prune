@@ -24,7 +24,9 @@ enum SystemRules {
     )
 
     /// Cache folders owned by more specific rules (excluded from the generic rule).
-    static let coveredCacheNames: Set<String> = ["CocoaPods", "org.swift.swiftpm", "Homebrew", "JetBrains", "Yarn"]
+    static let coveredCacheNames: Set<String> = [
+        "CocoaPods", "org.swift.swiftpm", "Homebrew", "JetBrains", "Yarn", "Adobe Camera Raw 2",
+    ]
 
     static let genericCaches = Rule(
         id: "app-caches",

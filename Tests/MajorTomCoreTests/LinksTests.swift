@@ -277,4 +277,21 @@ import Testing
         let report = w.engine(checksumCapBytes: LinkEngine.defaultChecksumCapBytes).offload(entries: ["Shoot"], execute: true)
         #expect(report.files == 0 && FS.exists(w.work.appending(path: "Shoot/big.mov")))
     }
+
+    @Test func caseInsensitiveDiffMatchesMixedCaseFolderAndFileNames() throws {
+        let w = try World()
+        let date = Date(timeIntervalSinceNow: -100 * 86400)
+        try w.f.file("Shoot1/RAW/DSC_0001.ARW", bytes: 4000, in: w.work)
+        try w.f.file("shoot1/raw/dsc_0001.arw", bytes: 4000, in: w.backup)
+        try FileTimes.set(w.work.appending(path: "Shoot1/RAW/DSC_0001.ARW"), modified: date)
+        try FileTimes.set(w.backup.appending(path: "shoot1/raw/dsc_0001.arw"), modified: date)
+
+        let insensitive = LinkScanner.diff(w.link, probe: w.probe, caseInsensitive: true)
+        #expect(insensitive.count == 1)
+        #expect(insensitive.first?.status == .backedUp)
+
+        let sensitive = LinkScanner.diff(w.link, probe: w.probe, caseInsensitive: false)
+        #expect(sensitive.count == 2)
+        #expect(Set(sensitive.map(\.status)) == [.missing, .backupOnly])
+    }
 }

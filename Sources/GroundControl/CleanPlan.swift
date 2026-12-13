@@ -60,7 +60,11 @@ public struct CleanPlan: Sendable {
 
     public var sizes: [String: Int64] {
         var out: [String: Int64] = [:]
-        for g in groups { for item in g.items { out[item.id] = item.size ?? 0 } }
+        for g in groups {
+            for item in g.items {
+                out["\(g.ruleID)::\(item.id)"] = item.size ?? 0
+            }
+        }
         return out
     }
 }

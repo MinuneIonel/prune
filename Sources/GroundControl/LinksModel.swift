@@ -39,6 +39,8 @@ public final class LinksModel {
     @ObservationIgnored private var cancel: CancellationFlag?
     /// Reads the shared checksum cap from Settings (defaults to 1 GB).
     @ObservationIgnored var checksumCapProvider: @MainActor () -> Int64 = { LinkEngine.defaultChecksumCapBytes }
+    /// Persists the "Compare every byte" toggle back into Settings → External (`offloadChecksumCapMB`).
+    @ObservationIgnored var onSetThorough: (@MainActor (Bool) -> Void)?
     /// Notifies `GroundControlModel` when a run finishes so History and free-space gauges stay current.
     @ObservationIgnored var onRunFinished: (@MainActor (LinkRunReport) -> Void)?
 
@@ -49,9 +51,24 @@ public final class LinksModel {
     /// Names of the selected link's checked items.
     public var checked: Set<String> = []
     public private(set) var run: LinkRun?
-    /// Hash every byte on both sides before anything leaves this Mac (overrides the Settings checksum cap).
-    public var thoroughVerification = false
+    /// Local override used only when `LinksModel` runs standalone without `GroundControlModel`.
+    private var localThorough = false
     public private(set) var message: String?
+
+    /// Hash every byte on both sides before anything leaves this Mac (backed by Settings → External when hosted).
+    public var thoroughVerification: Bool {
+        get { localThorough || checksumCapProvider() == .max }
+        set {
+            if let onSetThorough {
+                localThorough = false
+                onSetThorough(newValue)
+            } else {
+                localThorough = newValue
+            }
+        }
+    }
+
+    public func clearMessage() { message = nil }
 
     public init(environment: AppEnvironment) {
         self.environment = environment
@@ -204,11 +221,25 @@ public final class LinksModel {
         checkedEntries(link).filter { $0.state == .backedUp && !$0.remembered && $0.localBytes > 0 }
     }
 
+    /// File-by-file diff for a single top-level entry (for inspecting pending changes and conflicts).
+    public func diff(for link: FolderLink, entry: LinkEntry) async -> [FileDiff] {
+        let probe = environment.offloadProbe
+        let entryName = entry.name
+        return await Task.detached(priority: .userInitiated) {
+            LinkScanner.diff(link, entry: entryName, probe: probe)
+        }.value
+    }
+
     // MARK: Acting (always: confirm first)
 
     public func reviewBackUp(_ link: FolderLink) {
         guard run == nil, let report = reports[link.id], report.destinationConnected, report.pendingCount > 0 else { return }
         run = LinkRun(link: link, action: .backUp, entries: nil, bytes: report.pendingBytes, files: report.pendingCount)
+    }
+
+    public func reviewBackUp(_ link: FolderLink, entry: LinkEntry) {
+        guard run == nil, reports[link.id]?.destinationConnected == true, entry.pendingCount > 0 else { return }
+        run = LinkRun(link: link, action: .backUp, entries: [entry.name], bytes: entry.pendingBytes, files: entry.pendingCount)
     }
 
     public func reviewOffload(_ link: FolderLink) {

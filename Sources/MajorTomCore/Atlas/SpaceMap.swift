@@ -153,6 +153,7 @@ public final class SpaceMapScanner: Sendable {
         closedir(dir)
 
         for child in names {
+            if cancel.isCancelled { break }
             let childPath = path == "/" ? "/" + child : path + "/" + child
             var st = stat()
             guard lstat(childPath, &st) == 0 else { continue }
@@ -189,6 +190,11 @@ public final class SpaceMapScanner: Sendable {
         }
 
         @Sendable func descend(_ sub: (path: String, name: String)) -> MapNode {
+            if cancel.isCancelled {
+                return MapNode(name: sub.name, path: sub.path, size: 0, isDirectory: true, kind: .other,
+                               origin: nil, lastUsed: nil, children: [], smallBytes: 0, smallCount: 0,
+                               kindBytes: [Int64](repeating: 0, count: FileKind.allCases.count))
+            }
             let says = FileClassifier.directory(name: sub.name, homeRelative: homeRelative(sub.path))
             let next = Inherited(kind: says.kind ?? inherited.kind, origin: says.origin ?? inherited.origin)
             return scanDirectory(sub.path, name: sub.name, inherited: next, device: device, depth: depth + 1)
@@ -199,12 +205,19 @@ public final class SpaceMapScanner: Sendable {
             let slots = Mutex<[MapNode?]>(Array(repeating: nil, count: subdirectories.count))
             let list = subdirectories
             DispatchQueue.concurrentPerform(iterations: list.count) { i in
+                if cancel.isCancelled { return }
                 let node = descend(list[i])
                 slots.withLock { $0[i] = node }
             }
             nodes = slots.withLock { $0.compactMap { $0 } }
         } else {
-            nodes = subdirectories.map(descend)
+            var collected: [MapNode] = []
+            collected.reserveCapacity(subdirectories.count)
+            for sub in subdirectories {
+                if cancel.isCancelled { break }
+                collected.append(descend(sub))
+            }
+            nodes = collected
         }
         for node in nodes {
             size += node.size

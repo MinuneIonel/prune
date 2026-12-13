@@ -116,4 +116,81 @@ struct LinksModelTests {
         let library = try #require(map.root.children.first { $0.name == "Library" })
         #expect(library.children.allSatisfy { atlas.trashRefusal($0) != nil })
     }
+
+    @Test func mapRefusesProjectsManagedLibrariesAndSymlinkEscapesAndLogsTrashToHistory() async throws {
+        let w = try World()
+        let model = GroundControlModel(environment: w.env)
+        let atlas = model.atlas
+
+        // Create a Capture One catalog, a git repo, a symlink escape, and a plain removable folder.
+        let catalog = w.url("Pictures/Catalog.cocatalog")
+        try FileManager.default.createDirectory(at: catalog, withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: catalog.appending(path: "Catalog.cocatalogdb"))
+        let repo = w.url("ScratchRepo")
+        try FileManager.default.createDirectory(at: repo.appending(path: ".git"), withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: repo.appending(path: "README.md"))
+        let outside = w.world.root.appending(path: "OutsideDir")
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: outside.appending(path: "secret.dat"))
+        try FileManager.default.createSymbolicLink(atPath: w.url("EscapeLink").path, withDestinationPath: outside.path)
+        let disposable = w.url("ScratchDump")
+        try FileManager.default.createDirectory(at: disposable, withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: disposable.appending(path: "old.bin"))
+
+        await atlas.scanIfNeeded()
+        let map = try #require(atlas.map)
+
+        // Configured project root (~WebstormProjects) and any .git repo are refused.
+        let webstorm = try #require(map.root.children.first { $0.name == "WebstormProjects" })
+        #expect(atlas.trashRefusal(webstorm) != nil)
+        let repoNode = try #require(map.root.children.first { $0.name == "ScratchRepo" })
+        #expect(atlas.trashRefusal(repoNode) != nil)
+        // Managed Capture One catalog is refused.
+        let catalogNode = MapNode(name: "Catalog.cocatalog", path: catalog.path, size: 100_000, isDirectory: true,
+                                  kind: .photo, origin: nil, lastUsed: nil, children: [], smallBytes: 0,
+                                  smallCount: 0, kindBytes: Array(repeating: 0, count: FileKind.allCases.count))
+        #expect(atlas.trashRefusal(catalogNode) != nil)
+        // Path through a symlink escaping home is refused.
+        let escapedNode = MapNode(name: "secret.dat", path: w.url("EscapeLink/secret.dat").path, size: 100_000,
+                                  isDirectory: false, kind: .other, origin: nil, lastUsed: nil, children: [],
+                                  smallBytes: 0, smallCount: 0, kindBytes: [])
+        #expect(atlas.trashRefusal(escapedNode) != nil)
+
+        // Plain user folder can be trashed and is appended to history.jsonl as "space-map".
+        let dumpNode = try #require(map.root.children.first { $0.name == "ScratchDump" })
+        #expect(atlas.trashRefusal(dumpNode) == nil)
+        atlas.moveToTrash(dumpNode)
+        #expect(!FS.exists(disposable))
+        #expect(FS.exists(w.world.trashFolder.appending(path: "ScratchDump/old.bin")))
+        #expect(model.history.first?.ruleIDs == ["space-map"])
+        #expect(model.historyRuleTitle(for: "space-map") == "Space map")
+    }
+
+    @Test func linksSupportPerEntryDiffPerEntryBackupAndPersistedThoroughToggle() async throws {
+        let w = try World()
+        let model = GroundControlModel(environment: w.env)
+        let links = model.links
+        let link = try #require(links.selectedLink)
+        await links.compareAll()
+
+        let lookbook = try #require(links.reports[link.id]?.entries.first { $0.name == "2026-11 Lookbook shoot" })
+        let diffs = await links.diff(for: link, entry: lookbook)
+        #expect(diffs.count == 3 && diffs.allSatisfy { $0.status == .missing })
+
+        // Back up just one shoot, leaving Club residency untouched.
+        links.reviewBackUp(link, entry: lookbook)
+        #expect(links.run?.entries == ["2026-11 Lookbook shoot"] && links.run?.files == 3)
+        await links.confirmRun()
+        links.dismissRun()
+        #expect(links.reports[link.id]?.entries.first { $0.name == "2026-11 Lookbook shoot" }?.state == .backedUp)
+        #expect(links.reports[link.id]?.entries.first { $0.name == "2026-10 Club residency" }?.state == .partial)
+
+        // Toggling thoroughVerification persists into Settings.offloadChecksumCapMB.
+        #expect(!links.thoroughVerification)
+        links.thoroughVerification = true
+        #expect(model.settings.offloadChecksumCapMB == 1_000_000)
+        #expect(w.world.settingsStore.load().offloadChecksumCapMB == 1_000_000)
+        links.thoroughVerification = false
+        #expect(model.settings.offloadChecksumCapMB == OffloadEngine.defaultChecksumCapMB)
+    }
 }

@@ -76,4 +76,31 @@ import Testing
         let c1 = try await MediaRules.captureOnePreviews.resolve(ctx)
         #expect(c1.count == 1 && c1[0].path?.lastPathComponent == "Cache")
     }
+
+    @Test func captureOneLibrariesAndResolveProjectsAreProtectedInUserFiles() async throws {
+        let f = try Fixture()
+        var s = Settings()
+        s.largeFileThresholdMB = 1
+        s.oldFileMinimumMB = 1
+        try f.file("Documents/Studio.cocatalog/Studio.cocatalogdb", bytes: 2_000_000)
+        try f.file("Documents/Shoot.cosession/Shoot.cosessiondb", bytes: 2_000_000)
+        try f.file("Documents/Edit/Show.dra/clip.mov", bytes: 2_000_000)
+        try f.file("Documents/Edit/OptimizedMedia/render.mov", bytes: 2_000_000)
+        let ctx = f.context(settings: s)
+        let items = try await FilesRules.largeFiles.resolve(ctx)
+        #expect(!items.contains { $0.path?.path.contains("Studio.cocatalog") == true })
+        #expect(!items.contains { $0.path?.path.contains("Shoot.cosession") == true })
+        #expect(!items.contains { $0.path?.path.contains("OptimizedMedia") == true })
+        #expect(UserFilesPolicy.isManagedLibrary(name: "Studio.cocatalog"))
+        #expect(UserFilesPolicy.isManagedLibrary(name: "Shoot.cosession"))
+    }
+
+    @Test func spaceMapScannerRespectsImmediateCancellation() throws {
+        let f = try Fixture()
+        try f.file("A/one.bin", bytes: 200_000)
+        try f.file("B/two.bin", bytes: 200_000)
+        let scanner = SpaceMapScanner(root: f.home, home: f.home, keepBytes: 1)
+        scanner.cancel.cancel()
+        #expect(scanner.scan() == nil)
+    }
 }
