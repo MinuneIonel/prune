@@ -81,6 +81,15 @@ public final class GroundControlModel {
         reloadHistory()
         reloadHibernations()
         reloadOffloadRecords()
+        self.links.checksumCapProvider = { [weak self] in
+            let mb = self?.settings.offloadChecksumCapMB ?? OffloadEngine.defaultChecksumCapMB
+            return mb >= 1_000_000 ? .max : Int64(max(1, mb)) * 1_000_000
+        }
+        self.links.onRunFinished = { [weak self] report in
+            guard let self else { return }
+            if report.action == .offload && report.files > 0 { self.reloadHistory() }
+            self.refreshDisk()
+        }
     }
 
     // MARK: Rules and totals
@@ -89,6 +98,20 @@ public final class GroundControlModel {
     public var rules: [Rule] { environment.rules.filter { !settings.disabledRuleIDs.contains($0.id) } }
 
     public func rule(id: String) -> Rule? { environment.rules.first { $0.id == id } }
+
+    /// Human-readable label for a rule ID stored in `history.jsonl` (including hibernation and both offload flows).
+    public func historyRuleTitle(for ruleID: String) -> String {
+        if let r = rule(id: ruleID) { return r.title }
+        if ruleID == "link-offload" { return "Linked folder offload" }
+        if ruleID.hasPrefix("offload:") {
+            let kind = OffloadKind(rawValue: String(ruleID.dropFirst("offload:".count)))
+            return kind.map { "External drive offload (\($0.title.lowercased()))" } ?? "External drive offload"
+        }
+        if let path = ProjectHibernation.projectPath(ruleID: ruleID) {
+            return "Hibernate \(path.lastPathComponent)"
+        }
+        return ruleID
+    }
 
     /// Categories that have at least one enabled rule, in catalogue order.
     public var categories: [RuleCategory] {

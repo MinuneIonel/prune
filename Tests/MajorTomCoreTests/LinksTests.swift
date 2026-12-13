@@ -7,6 +7,7 @@ import Testing
     struct World {
         let f: Fixture
         let link: FolderLink
+        let probe: FakeVolumeProbe
         let trash: URL
         var work: URL { link.sourceURL }
         var backup: URL { link.destinationURL }
@@ -15,14 +16,16 @@ import Testing
             f = try Fixture()
             let work = try f.dir("Studio")
             let drive = try f.dir("Drive", in: f.root)
+            probe = FakeVolumeProbe(root: drive)
             link = FolderLink(name: "Studio", source: work.path(percentEncoded: false),
                               destination: drive.appending(path: "Studio Backup").path(percentEncoded: false),
                               offloadAfterDays: 60)
             trash = f.root.appending(path: "Trash", directoryHint: .isDirectory)
         }
 
-        func engine(thorough: Bool = false) -> LinkEngine {
-            LinkEngine(link: link, home: f.home, remover: FolderTrashRemover(trashFolder: trash), thorough: thorough)
+        func engine(checksumCapBytes: Int64 = 16 << 20, thorough: Bool = false) -> LinkEngine {
+            LinkEngine(link: link, home: f.home, probe: probe, remover: FolderTrashRemover(trashFolder: trash),
+                       checksumCapBytes: checksumCapBytes, thorough: thorough)
         }
 
         /// A file on either or both sides with the same content and date.
@@ -37,7 +40,11 @@ import Testing
             }
         }
 
-        func entry(_ name: String) -> LinkEntry? { LinkScanner.report(link).entries.first { $0.name == name } }
+        func report(previous: LinkReport? = nil) -> LinkReport {
+            LinkScanner.report(link, previous: previous, probe: probe)
+        }
+
+        func entry(_ name: String) -> LinkEntry? { report().entries.first { $0.name == name } }
     }
 
     @Test func reportTellsTheStatesApart() throws {
@@ -52,7 +59,7 @@ import Testing
         try FileTimes.set(w.backup.appending(path: "Edited/set.avc"), modified: Date(timeIntervalSinceNow: -10 * 86400))
         try w.put(".DS_Store", remote: false)
 
-        let report = LinkScanner.report(w.link)
+        let report = w.report()
         let states = Dictionary(uniqueKeysWithValues: report.entries.map { ($0.name, $0.state) })
         #expect(states == ["Done shoot": .backedUp, "Half": .partial, "New": .notBackedUp, "Gone": .offloaded,
                            "Edited": .conflict])
@@ -80,7 +87,7 @@ import Testing
         let report = w.engine().backUp(execute: true)
         #expect(report.problems.isEmpty)
         #expect(report.files == 3)
-        let after = LinkScanner.report(w.link)
+        let after = w.report()
         #expect(after.pendingCount == 0)
         #expect(after.entries.allSatisfy { $0.state == .backedUp })
         #expect(try Data(contentsOf: w.backup.appending(path: "Shoot/raw/a.arw")) == Data(contentsOf: w.work.appending(path: "Shoot/raw/a.arw")))
@@ -188,7 +195,8 @@ import Testing
         try FileTimes.set(drive.appending(path: "Documents/x.pdf"), modified: date)
         let homeLink = FolderLink(name: "Home", source: w.f.home.path(percentEncoded: false),
                                   destination: drive.path(percentEncoded: false))
-        let engine = LinkEngine(link: homeLink, home: w.f.home, remover: FolderTrashRemover(trashFolder: w.trash))
+        let engine = LinkEngine(link: homeLink, home: w.f.home, probe: FakeVolumeProbe(root: drive),
+                                remover: FolderTrashRemover(trashFolder: w.trash))
         let report = engine.offload(entries: ["Documents"], execute: true)
         #expect(report.files == 0 && report.problems.first?.error?.contains("protected") == true)
         #expect(FS.exists(w.f.home.appending(path: "Documents/x.pdf")))
@@ -198,13 +206,13 @@ import Testing
         let w = try World()
         try w.put("Shoot/a.arw")
         try w.put("New/b.arw", remote: false)
-        let before = LinkScanner.report(w.link)
+        let before = w.report()
         #expect(before.destinationConnected)
 
         // "Unplug" the drive.
         try FileManager.default.moveItem(at: w.f.root.appending(path: "Drive"), to: w.f.root.appending(path: "Unplugged"))
-        #expect(!w.link.destinationConnected)
-        let away = LinkScanner.report(w.link, previous: before)
+        #expect(!w.link.isDestinationConnected(probe: w.probe))
+        let away = w.report(previous: before)
         #expect(!away.destinationConnected)
         let shoot = away.entries.first { $0.name == "Shoot" }
         #expect(shoot?.state == .backedUp && shoot?.remembered == true)
@@ -216,7 +224,7 @@ import Testing
 
         // Changed since the last comparison: no longer assumed to be backed up.
         try Data(repeating: 0x62, count: 5000).write(to: w.work.appending(path: "Shoot/a.arw"))
-        #expect(LinkScanner.report(w.link, previous: before).entries.first { $0.name == "Shoot" }?.remembered == false)
+        #expect(w.report(previous: before).entries.first { $0.name == "Shoot" }?.remembered == false)
     }
 
     @Test func linkStoreRoundTrips() throws {
@@ -226,7 +234,47 @@ import Testing
         try store.save([w.link])
         #expect(store.load() == [w.link])
         try w.put("Shoot/a.arw")
-        store.remember(LinkScanner.report(w.link))
+        store.remember(w.report())
         #expect(store.lastReport(w.link.id)?.entries.first?.name == "Shoot")
+    }
+
+    @Test func liveProbeRefusesInternalDiskBackupFolder() throws {
+        let w = try World()
+        try w.put("Shoot/a.arw", remote: false)
+        // A plain temp folder lives on the internal disk, just like a stale /Volumes/<Drive> folder after an unmount.
+        let check = w.link.destinationCheck(probe: LiveVolumeProbe())
+        if case .notNetwork = check {} else { Issue.record("expected notNetwork for internal disk, got \(check)") }
+        #expect(!w.link.isDestinationConnected(probe: LiveVolumeProbe()))
+        let liveEngine = LinkEngine(link: w.link, home: w.f.home, probe: LiveVolumeProbe(),
+                                    remover: FolderTrashRemover(trashFolder: w.trash))
+        let report = liveEngine.backUp(execute: true)
+        #expect(report.files == 0 && !report.problems.isEmpty)
+        #expect(!FS.exists(w.backup.appending(path: "Shoot/a.arw")))
+    }
+
+    @Test func offloadRefusesFoldersContainingSymlinks() throws {
+        let w = try World()
+        try w.put("Bundle/a.arw")
+        try FileManager.default.createSymbolicLink(atPath: w.work.appending(path: "Bundle/current").path,
+                                                   withDestinationPath: "a.arw")
+        let report = w.engine().offload(entries: ["Bundle"], execute: true)
+        #expect(report.files == 0)
+        #expect(report.problems.first?.skipped?.contains("symbolic link") == true)
+        #expect(FS.exists(w.work.appending(path: "Bundle/a.arw")))
+        #expect(!FS.exists(w.trash.appending(path: "Bundle")))
+    }
+
+    @Test func sharedChecksumCapCatchesMidFileCorruptionBelowCap() throws {
+        let w = try World()
+        try w.put("Shoot/big.mov", bytes: 20_000_000)
+        let bad = w.backup.appending(path: "Shoot/big.mov")
+        var data = try Data(contentsOf: bad)
+        data[10_000_000] = 0x00
+        try data.write(to: bad)
+        try FileTimes.set(bad, modified: Date(timeIntervalSinceNow: -100 * 86400))
+
+        // Default unified cap (1 GB) hashes the entire 20 MB file and catches the mid-file corruption.
+        let report = w.engine(checksumCapBytes: LinkEngine.defaultChecksumCapBytes).offload(entries: ["Shoot"], execute: true)
+        #expect(report.files == 0 && FS.exists(w.work.appending(path: "Shoot/big.mov")))
     }
 }

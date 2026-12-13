@@ -351,6 +351,17 @@ func projectsCommand(_ args: Args) async throws {
 }
 
 struct OffloadJSON: Encodable {
+    struct LinkedSummary: Encodable {
+        var name: String
+        var source: String
+        var destination: String
+        var connected: Bool
+        var status: String
+        var backedUpBytes: Int64
+        var pendingBytes: Int64
+        var offloadedBytes: Int64
+        var offloadedCount: Int
+    }
     var destination: String?
     var ready: Bool
     var status: String
@@ -359,6 +370,7 @@ struct OffloadJSON: Encodable {
     var availableBytes: Int64?
     var incompleteCopies: [String]
     var offloaded: [OffloadRecord]
+    var linkedFolders: [LinkedSummary]
     var candidates: [OffloadCandidate]?
     var candidateBytes: Int64?
 }
@@ -370,6 +382,20 @@ func offloadCommand(_ args: Args) async throws {
     let check = engine.checkDestination()
     let records = engine.store.records()
     let partials = check.isReady ? (engine.destination.map { OffloadLayout.partials(in: $0) } ?? []).map(\.path) : []
+    let linkStore = LinkStore()
+    let savedLinks = linkStore.load()
+    let linkedSummaries: [OffloadJSON.LinkedSummary] = savedLinks.map { link in
+        let linkCheck = link.destinationCheck()
+        let report = LinkScanner.report(link, previous: linkStore.lastReport(link.id))
+        let offloadedEntries = report.entries.filter { $0.state == .offloaded }
+        return OffloadJSON.LinkedSummary(
+            name: link.name, source: link.source, destination: link.destination,
+            connected: linkCheck.isReady, status: linkCheck.message,
+            backedUpBytes: report.backedUpBytes, pendingBytes: report.pendingBytes,
+            offloadedBytes: offloadedEntries.reduce(0) { $0 + $1.backupOnlyBytes },
+            offloadedCount: offloadedEntries.count
+        )
+    }
     var candidates: [OffloadCandidate]?
     if args.has("--candidates") {
         if !args.has("--json") { FileHandle.standardError.write(Data("Looking for offload candidates…\n".utf8)) }
@@ -379,14 +405,21 @@ func offloadCommand(_ args: Args) async throws {
         try printJSON(OffloadJSON(destination: engine.destination?.path, ready: check.isReady, status: check.message,
                                   fileSystem: check.status?.fileSystem, mountedFrom: check.status?.mountedFrom,
                                   availableBytes: check.status?.availableBytes, incompleteCopies: partials,
-                                  offloaded: records, candidates: candidates,
+                                  offloaded: records, linkedFolders: linkedSummaries, candidates: candidates,
                                   candidateBytes: candidates.map { $0.reduce(0) { $0 + ($1.size ?? 0) } }))
         return
     }
-    print("Destination: \(engine.destination?.path ?? "not set (choose a folder in the app's Settings → External)")")
+    print("Archive destination: \(engine.destination?.path ?? "not set (choose a folder in the app's Settings → External)")")
     print("  \(check.isReady ? "ready" : "NOT READY"): \(check.message)")
     for p in partials { print("  incomplete copy: \(p)") }
-    print("\nOffloaded (\(records.count)):")
+    if !linkedSummaries.isEmpty {
+        print("\nLinked folders (\(linkedSummaries.count)):")
+        for l in linkedSummaries {
+            print("  \(l.name): \(l.source) → \(l.destination)  [\(l.connected ? "connected" : "not connected")]")
+            print("      \(fmt(l.backedUpBytes)) backed up, \(fmt(l.pendingBytes)) pending, \(l.offloadedCount) offloaded (\(fmt(l.offloadedBytes)))")
+        }
+    }
+    print("\nArchived offloads (\(records.count)):")
     for r in records {
         let m = r.manifest
         let state: String
@@ -425,7 +458,7 @@ do {
     case "projects": try await projectsCommand(args)
     case "offload": try await offloadCommand(args)
     case "map": mapCommand(args)
-    case "compare": compareCommand(args)
+    case "compare": try compareCommand(args)
     case "help", "--help", "-h": print(usage)
     default: throw CLIError("unknown command: \(args.command)\n\n\(usage)")
     }
@@ -458,18 +491,19 @@ func mapCommand(_ args: Args) {
     }
 }
 
-func compareCommand(_ args: Args) {
+func compareCommand(_ args: Args) throws {
     guard let from = args.values["--from"]?.first, let to = args.values["--to"]?.first else {
-        print("compare needs --from <folder> and --to <backup folder>")
-        return
+        throw CLIError("compare needs --from <folder> and --to <backup folder>")
     }
     let link = FolderLink(name: "compare", source: (from as NSString).expandingTildeInPath,
                           destination: (to as NSString).expandingTildeInPath)
+    let check = link.destinationCheck()
     let report = LinkScanner.report(link)
-    if !report.destinationConnected { print("The backup drive isn't connected: only the local side is shown.") }
+    if !report.destinationConnected { print("Backup unavailable (\(check.message)): only the local side is shown.") }
     for e in report.entries {
         let days = e.daysUntouched().map { "\($0) d" } ?? "—"
-        print("  \(e.state.rawValue.padding(toLength: 12, withPad: " ", startingAt: 0)) \(ByteFormat.string(e.localBytes).padding(toLength: 10, withPad: " ", startingAt: 0)) \(days.padding(toLength: 7, withPad: " ", startingAt: 0)) \(e.name)"
+        let shownBytes = e.state == .offloaded ? e.backupOnlyBytes : e.localBytes
+        print("  \(e.state.rawValue.padding(toLength: 12, withPad: " ", startingAt: 0)) \(ByteFormat.string(shownBytes).padding(toLength: 10, withPad: " ", startingAt: 0)) \(days.padding(toLength: 7, withPad: " ", startingAt: 0)) \(e.name)"
             + (e.isOffloadCandidate(afterDays: link.offloadAfterDays) ? "   ← could be offloaded" : ""))
     }
     print("\(ByteFormat.string(report.backedUpBytes)) backed up, \(ByteFormat.string(report.pendingBytes)) not yet (\(report.pendingCount) files)")

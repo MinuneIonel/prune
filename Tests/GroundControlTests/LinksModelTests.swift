@@ -17,12 +17,16 @@ struct LinksModelTests {
 
     @Test func compareBackUpOffloadAndBringBack() async throws {
         let w = try World()
-        let links = GroundControlModel(environment: w.env).links
+        let model = GroundControlModel(environment: w.env)
+        let links = model.links
         let link = try #require(links.selectedLink)
         await links.compareAll()
         let report = try #require(links.reports[link.id])
         #expect(report.pendingCount == 6)   // 2 of Club residency, 3 of Lookbook, the edited Festival set
         #expect(report.offloadCandidates(afterDays: link.offloadAfterDays).map(\.name) == ["2026-03 Starman promo"])
+        // The fixture's Archive tour starts on the backup only, so it surfaces in the unified Offloaded list right away.
+        #expect(links.offloadedItems.map(\.entry.name) == ["2025 Archive tour"])
+        #expect(model.totalOffloadedCount == 1)
 
         // Nothing can be offloaded that isn't fully on the backup, however it is selected.
         links.checked = ["2026-11 Lookbook shoot", "2026-10 Club residency"]
@@ -39,7 +43,7 @@ struct LinksModelTests {
         links.dismissRun()
         #expect(links.reports[link.id]?.pendingCount == 0)
 
-        // Offload the suggested shoot: to the fixture Trash, backup kept, logged.
+        // Offload the suggested shoot: to the fixture Trash, backup kept, logged and immediately visible in History & Offloaded.
         links.checkOffloadCandidates(link)
         #expect(links.checked == ["2026-03 Starman promo", "2026-06 Festival visuals"])   // both old, both safe now
         links.checked = ["2026-03 Starman promo"]
@@ -53,6 +57,9 @@ struct LinksModelTests {
         #expect(FS.exists(w.world.trashFolder.appending(path: "2026-03 Starman promo/raw/DSC_0412.ARW")))
         #expect(FS.exists(w.world.driveFolder.appending(path: "Studio Backup/2026-03 Starman promo/raw/DSC_0412.ARW")))
         #expect(w.world.historyLog.entries().last?.ruleIDs == ["link-offload"])
+        #expect(model.history.first?.ruleIDs == ["link-offload"])
+        #expect(model.historyRuleTitle(for: "link-offload") == "Linked folder offload")
+        #expect(model.totalOffloadedCount == 2)
         let entry = try #require(links.reports[link.id]?.entries.first { $0.name == "2026-03 Starman promo" })
         #expect(entry.state == .offloaded)
 
@@ -62,6 +69,21 @@ struct LinksModelTests {
         links.dismissRun()
         #expect(FS.exists(w.url("Studio/2026-03 Starman promo/raw/DSC_0412.ARW")))
         #expect(links.reports[link.id]?.entries.first { $0.name == "2026-03 Starman promo" }?.state == .backedUp)
+        #expect(model.totalOffloadedCount == 1)
+    }
+
+    @Test func linksShareExternalDriveValidationAndChecksumSettings() throws {
+        let w = try World()
+        let model = GroundControlModel(environment: w.env)
+        let source = w.url("Music")
+        let localBackup = w.url("LocalBackup")
+        try FileManager.default.createDirectory(at: localBackup, withIntermediateDirectories: true)
+        // Refuses linking to a folder on the internal disk (same probe as Archive offload).
+        #expect(model.links.problem(source: source, destination: localBackup)?.contains("external drive") == true)
+        // Shares Settings → External checksum cap ("Any size" -> Int64.max).
+        #expect(model.links.checksumCapBytes == 1_024_000_000)
+        model.setChecksumCapMB(1_000_000)
+        #expect(model.links.checksumCapBytes == .max)
     }
 
     @Test func linksCanBeAddedAndRemovedWithoutTouchingFolders() async throws {

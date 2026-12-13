@@ -23,24 +23,33 @@ struct SidebarView: View {
                     Image(systemName: "circle.hexagongrid")
                 }
                 .tag(SidebarSelection.map)
+            }
+            Section("External Drives") {
                 Label {
                     HStack {
-                        Text("Linked Folders")
+                        Text("Offload")
                         Spacer()
-                        if model.links.isComparing {
+                        if model.isScanningOffloadCandidates || model.links.isComparing {
                             ProgressView().controlSize(.mini)
                         } else if model.links.pendingBytes > 0 {
                             Text(ByteFormat.string(model.links.pendingBytes)).monospacedDigit().foregroundStyle(.orange)
-                                .help("Not on the backup yet")
-                        } else if model.links.offloadableBytes > 0 {
-                            Text(ByteFormat.string(model.links.offloadableBytes)).monospacedDigit().foregroundStyle(.secondary)
-                                .help("Backed up and untouched: could leave this Mac")
+                                .help("Not on the backup drive yet")
+                        } else if model.totalOffloadableBytes > 0 {
+                            Text(ByteFormat.string(model.totalOffloadableBytes))
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .help("Ready to offload to an external drive")
                         }
                     }
                 } icon: {
-                    Image(systemName: "link")
+                    let anyReady = model.destinationCheck.isReady || model.links.links.contains { model.links.isDestinationConnected($0) }
+                    Image(systemName: anyReady ? "externaldrive" : "externaldrive.badge.xmark")
                 }
-                .tag(SidebarSelection.links)
+                .help("Back up linked folders or archive stale projects, Xcode archives and cold files to an external drive")
+                .tag(SidebarSelection.offload)
+                Label("Offloaded", systemImage: "shippingbox.and.arrow.backward")
+                    .badge(model.totalOffloadedCount == 0 ? nil : Text("\(model.totalOffloadedCount)"))
+                    .tag(SidebarSelection.offloaded)
             }
             Section("Clean Up") {
                 row("Everything", systemImage: "square.stack.3d.up", bytes: model.reclaimable(category: nil))
@@ -69,28 +78,6 @@ struct SidebarView: View {
                     Image(systemName: "moon.zzz")
                 }
                 .tag(SidebarSelection.projects)
-            }
-            Section("Archive to External Drive") {
-                Label {
-                    HStack {
-                        Text("Offload")
-                        Spacer()
-                        if model.isScanningOffloadCandidates {
-                            ProgressView().controlSize(.mini)
-                        } else if model.offloadCandidateTotal > 0 {
-                            Text(ByteFormat.string(model.offloadCandidateTotal))
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                } icon: {
-                    Image(systemName: model.destinationCheck.isReady ? "externaldrive" : "externaldrive.badge.xmark")
-                }
-                .help(model.destinationCheck.isReady ? "Copy to the external drive, verify, then move to the Trash" : model.destinationCheck.message)
-                .tag(SidebarSelection.offload)
-                Label("Offloaded", systemImage: "shippingbox.and.arrow.backward")
-                    .badge(model.offloadRecords.isEmpty ? nil : Text("\(model.offloadRecords.count)"))
-                    .tag(SidebarSelection.offloaded)
             }
             Section("Log") {
                 Label("History", systemImage: "clock.arrow.circlepath")

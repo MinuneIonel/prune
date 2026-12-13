@@ -23,13 +23,24 @@ public struct LinkRun: Sendable, Equatable {
     public var isRunning: Bool { if case .running = phase { true } else { false } }
 }
 
+/// An item that lives only on a linked folder's backup drive (shown in the unified Offloaded view).
+public struct OffloadedLinkItem: Sendable, Identifiable, Hashable {
+    public var id: String { "\(link.id.uuidString):\(entry.name)" }
+    public var link: FolderLink
+    public var entry: LinkEntry
+    public var connected: Bool
+}
+
 /// Linked folders: which of your work is on the backup drive, what still needs copying, what could leave this Mac.
 @MainActor
 @Observable
 public final class LinksModel {
     @ObservationIgnored private let environment: AppEnvironment
     @ObservationIgnored private var cancel: CancellationFlag?
-    @ObservationIgnored private var runTask: Task<Void, Never>?
+    /// Reads the shared checksum cap from Settings (defaults to 1 GB).
+    @ObservationIgnored var checksumCapProvider: @MainActor () -> Int64 = { LinkEngine.defaultChecksumCapBytes }
+    /// Notifies `GroundControlModel` when a run finishes so History and free-space gauges stay current.
+    @ObservationIgnored var onRunFinished: (@MainActor (LinkRunReport) -> Void)?
 
     public private(set) var links: [FolderLink]
     public private(set) var reports: [UUID: LinkReport] = [:]
@@ -38,7 +49,7 @@ public final class LinksModel {
     /// Names of the selected link's checked items.
     public var checked: Set<String> = []
     public private(set) var run: LinkRun?
-    /// Hash every byte on both sides before anything leaves this Mac.
+    /// Hash every byte on both sides before anything leaves this Mac (overrides the Settings checksum cap).
     public var thoroughVerification = false
     public private(set) var message: String?
 
@@ -63,10 +74,37 @@ public final class LinksModel {
 
     public var pendingBytes: Int64 { links.reduce(0) { $0 + (reports[$1.id]?.pendingBytes ?? 0) } }
 
+    /// Every offloaded item across all linked folders (lives on the backup only), biggest first.
+    public var offloadedItems: [OffloadedLinkItem] {
+        links.flatMap { link -> [OffloadedLinkItem] in
+            guard let report = reports[link.id] else { return [] }
+            let connected = report.destinationConnected
+            return report.entries
+                .filter { $0.state == .offloaded && $0.backupOnlyCount > 0 }
+                .map { OffloadedLinkItem(link: link, entry: $0, connected: connected) }
+        }
+        .sorted { $0.entry.backupOnlyBytes > $1.entry.backupOnlyBytes }
+    }
+
+    public func destinationCheck(_ link: FolderLink) -> DestinationCheck {
+        link.destinationCheck(probe: environment.offloadProbe)
+    }
+
+    public func isDestinationConnected(_ link: FolderLink) -> Bool {
+        destinationCheck(link).isReady
+    }
+
+    /// Active full-hash cap in bytes, shared with Settings → External (`offloadChecksumCapMB`).
+    public var checksumCapBytes: Int64 {
+        thoroughVerification ? .max : checksumCapProvider()
+    }
+
     // MARK: Editing links
 
     private func persist() {
-        do { try environment.linkStore.save(links) } catch { message = "Couldn't save the links: \(error.localizedDescription)" }
+        do { try environment.linkStore.save(links); message = nil } catch {
+            message = "Couldn't save the links: \(error.localizedDescription)"
+        }
     }
 
     /// Nil when the pair is fine; otherwise why it can't be linked.
@@ -74,8 +112,18 @@ public final class LinksModel {
         let s = source.resolvingSymlinksInPath().path, d = destination.resolvingSymlinksInPath().path
         if s == d { return "Choose two different folders." }
         if s.hasPrefix(d + "/") || d.hasPrefix(s + "/") { return "One folder is inside the other." }
-        if links.contains(where: { $0.source == source.path(percentEncoded: false) && $0.destination == destination.path(percentEncoded: false) }) {
+        let stdSource = source.standardizedFileURL.path(percentEncoded: false)
+        let stdDest = destination.standardizedFileURL.path(percentEncoded: false)
+        if links.contains(where: { $0.source == stdSource && $0.destination == stdDest }) {
             return "These two folders are already linked."
+        }
+        switch DestinationCheck.checkFolderOrAnchor(destination, probe: environment.offloadProbe) {
+        case .notNetwork:
+            return "Choose a folder on an external drive or network share — a folder on this Mac's own disk can't be a backup."
+        case .readOnly:
+            return "That external drive is mounted read-only."
+        case .ready, .missing, .notSet:
+            break
         }
         return nil
     }
@@ -123,7 +171,10 @@ public final class LinksModel {
         guard !comparing.contains(link.id) else { return }
         comparing.insert(link.id)
         let previous = reports[link.id] ?? environment.linkStore.lastReport(link.id)
-        let report = await Task.detached(priority: .userInitiated) { LinkScanner.report(link, previous: previous) }.value
+        let probe = environment.offloadProbe
+        let report = await Task.detached(priority: .userInitiated) {
+            LinkScanner.report(link, previous: previous, probe: probe)
+        }.value
         comparing.remove(link.id)
         guard links.contains(where: { $0.id == link.id }) else { return }
         reports[link.id] = report
@@ -177,8 +228,10 @@ public final class LinksModel {
         guard var current = run, current.phase == .confirm else { return }
         let flag = CancellationFlag()
         cancel = flag
-        let engine = LinkEngine(link: current.link, home: environment.context.home, remover: environment.remover,
-                                history: environment.history, thorough: thoroughVerification, cancel: flag)
+        let cap = checksumCapBytes
+        let engine = LinkEngine(link: current.link, home: environment.context.home, probe: environment.offloadProbe,
+                                remover: environment.remover, history: environment.history,
+                                checksumCapBytes: cap, thorough: thoroughVerification || cap == .max, cancel: flag)
         current.phase = .running(LinkProgress(totalBytes: current.bytes, totalFiles: current.files))
         run = current
         let latest = Mutex<LinkProgress?>(nil)
@@ -201,6 +254,7 @@ public final class LinksModel {
         cancel = nil
         run?.phase = .finished(report)
         if action == .offload { checked.subtract(report.outcomes.filter(\.succeeded).map(\.name)) }
+        onRunFinished?(report)
         await compare(current.link)
     }
 

@@ -15,7 +15,7 @@ struct HistoryView: View {
                 List {
                     Section {
                         ForEach(model.history) { entry in
-                            HistoryRow(entry: entry, ruleTitle: { model.rule(id: $0)?.title ?? $0 })
+                            HistoryRow(entry: entry, ruleTitle: { model.historyRuleTitle(for: $0) })
                         }
                     } header: {
                         HStack {

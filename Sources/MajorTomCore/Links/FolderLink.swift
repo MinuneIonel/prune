@@ -24,18 +24,18 @@ public struct FolderLink: Codable, Sendable, Identifiable, Hashable {
     public var sourceURL: URL { URL(filePath: source, directoryHint: .isDirectory) }
     public var destinationURL: URL { URL(filePath: destination, directoryHint: .isDirectory) }
 
-    /// True when the drive holding the backup folder is there. For `/Volumes/Drive/…` that means the volume is
-    /// mounted (the folder itself may not exist yet); elsewhere, that the folder's parent exists.
-    public var destinationConnected: Bool {
-        let parts = destination.split(separator: "/").map(String.init)
-        let anchor: String
-        if parts.count >= 2, parts[0] == "Volumes" {
-            anchor = "/Volumes/" + parts[1]
-        } else {
-            anchor = destinationURL.deletingLastPathComponent().path(percentEncoded: false)
-        }
-        return FS.isDirectory(URL(filePath: anchor))
+    /// Checks via `probe` (default `LiveVolumeProbe`) whether the backup drive is genuinely mounted as an external
+    /// drive or network share — refusing stale `/Volumes/<Drive>` directories left behind on the internal disk.
+    public func destinationCheck(probe: any VolumeProbe = LiveVolumeProbe()) -> DestinationCheck {
+        DestinationCheck.checkFolderOrAnchor(destinationURL, probe: probe)
     }
+
+    /// True when the drive holding the backup folder is connected and writable on an external/network volume.
+    public func isDestinationConnected(probe: any VolumeProbe = LiveVolumeProbe()) -> Bool {
+        destinationCheck(probe: probe).isReady
+    }
+
+    public var destinationConnected: Bool { isDestinationConnected() }
 }
 
 /// How one file compares with its copy.
@@ -184,10 +184,12 @@ public enum LinkScanner {
             || [".localized", ".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100"].contains(name)
     }
 
-    /// Every regular file below `root` (optionally only below its top-level item `entry`), keyed by relative path.
-    /// Symlinks are neither followed nor listed.
-    static func walk(_ root: String, entry: String? = nil, cancel: CancellationFlag) -> [String: FileFact] {
+    /// Every regular file below `root` (optionally only below its top-level item `entry`), keyed by relative path,
+    /// plus any symbolic links found (which aren't followed or mirrored to plain folders).
+    static func walkWithSymlinks(_ root: String, entry: String? = nil,
+                                 cancel: CancellationFlag) -> (files: [String: FileFact], symlinks: [String]) {
         var out: [String: FileFact] = [:]
+        var symlinks: [String] = []
         func visit(_ path: String, _ rel: String) {
             if cancel.isCancelled { return }
             var st = stat()
@@ -202,6 +204,8 @@ public enum LinkScanner {
                 let m = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
                 let a = Double(st.st_atimespec.tv_sec) + Double(st.st_atimespec.tv_nsec) / 1e9
                 out[rel] = FileFact(size: Int64(st.st_size), modified: m, used: max(m, a))
+            case S_IFLNK:
+                if !rel.isEmpty { symlinks.append(rel) }
             default:
                 return
             }
@@ -211,14 +215,19 @@ public enum LinkScanner {
         } else {
             visit(root, "")
         }
-        return out
+        return (out, symlinks)
+    }
+
+    static func walk(_ root: String, entry: String? = nil, cancel: CancellationFlag) -> [String: FileFact] {
+        walkWithSymlinks(root, entry: entry, cancel: cancel).files
     }
 
     /// File-by-file comparison, sorted by path. `entry` limits it to one top-level item.
     public static func diff(_ link: FolderLink, entry: String? = nil,
+                            probe: any VolumeProbe = LiveVolumeProbe(),
                             cancel: CancellationFlag = CancellationFlag()) -> [FileDiff] {
         let local = walk(link.source.trimmingSuffix("/"), entry: entry, cancel: cancel)
-        let remote = link.destinationConnected
+        let remote = link.isDestinationConnected(probe: probe)
             ? walk(link.destination.trimmingSuffix("/"), entry: entry, cancel: cancel) : [:]
         var out: [FileDiff] = []
         out.reserveCapacity(local.count)
@@ -228,7 +237,7 @@ public enum LinkScanner {
                 let sameDate = abs(l.modified - r.modified) <= dateTolerance
                 if l.size == r.size && sameDate {
                     status = .backedUp
-                } else if r.modified > l.modified + dateTolerance {
+                } else if r.modified > l.modified + dateTolerance || (l.size != r.size && r.modified > l.modified) {
                     status = .conflict
                 } else {
                     status = .changed
@@ -250,13 +259,14 @@ public enum LinkScanner {
     /// Sums the comparison up per top-level item. With the backup drive away, states are carried over from
     /// `previous` for items that haven't changed locally since, and marked `remembered`.
     public static func report(_ link: FolderLink, previous: LinkReport? = nil,
+                              probe: any VolumeProbe = LiveVolumeProbe(),
                               cancel: CancellationFlag = CancellationFlag()) -> LinkReport {
-        let connected = link.destinationConnected
+        let connected = link.isDestinationConnected(probe: probe)
         let sourceExists = FS.isDirectory(link.sourceURL)
         var byName: [String: LinkEntry] = [:]
         var kindBytes: [String: [Int64]] = [:]
         let source = link.source.trimmingSuffix("/")
-        for file in diff(link, cancel: cancel) {
+        for file in diff(link, probe: probe, cancel: cancel) {
             let top = file.relativePath.split(separator: "/", maxSplits: 1).first.map(String.init) ?? file.relativePath
             let isDirectory = file.relativePath.contains("/")
             var e = byName[top] ?? LinkEntry(name: top, isDirectory: isDirectory, kind: .other)

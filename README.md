@@ -18,14 +18,11 @@ developer disk cleaner, combined with the sunburst idea of DiskViz. Everything M
 - **Where it comes from.** Files are attributed to the app, camera or site they came from, using names, locations
   and the download metadata macOS keeps: DaVinci Resolve, Capture One, OBS recordings, a Sony or Blackmagic
   camera, AirDrop, a website. File contents are never read for this.
-- **Linked folders.** Pair a working folder with its copy on an external drive. Each shoot or project in it shows
-  as backed up, partly backed up, not backed up, or on the backup only.
-  - *Back Up* copies what is missing or newer, reads each copy back from the drive and compares it.
-  - *Offload* frees the local copy of things that are fully on the backup and untouched for a number of days you
-    choose. Every file is compared with its copy (size, date, content) right before, then the item goes to the
-    Trash. One mismatch and the whole item stays.
-  - *Bring Back* copies an offloaded item back.
-  - With the drive unplugged, the last comparison is remembered and marked as such; nothing can be offloaded.
+- **External Drives (unified Offload & Offloaded).** One hub for both live **Linked Folders** (1:1 mirrors on an
+  external drive with Back Up, verified Offload to Trash, and Bring Back) and one-off **Projects & Archives**
+  snapshots (verified `.tar` archives with manifests). Both share the same external-drive mount check (`statfs`),
+  verification checksum cap (Settings → External), and unified **Offloaded** restore list.
+  - With a drive unplugged, the last comparison is remembered and marked as such; nothing can be offloaded.
 - **Photo & video app caches** under Clean Up: Resolve render cache, Adobe media cache, Capture One catalog
   previews, each with what deleting it costs.
 
@@ -116,9 +113,9 @@ Tools you don't have installed simply show nothing.
 
 ## Requirements
 
-- macOS 26
+- macOS 15+ (uses Liquid Glass styling automatically on macOS 26+)
 - Apple Silicon (an Intel Mac may work when built from source, but is untested)
-- Xcode 26 / Swift 6.2 to build (Command Line Tools alone may lack the macOS 26 SDK)
+- Xcode / Swift 6.2+ to build
 
 No third-party dependencies.
 

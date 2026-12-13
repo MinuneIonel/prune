@@ -4,7 +4,6 @@ import SwiftUI
 
 enum SidebarSelection: Hashable {
     case map
-    case links
     case all
     case category(RuleCategory)
     case projects
@@ -18,6 +17,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openSettings) private var openSettings
     @State private var sidebar: SidebarSelection? = ContentView.initialSidebar()
+    @State private var offloadTab: OffloadHubView.Tab = ContentView.initialOffloadTab()
 
     /// A function, not an inline `switch`: the `@State` macro (Swift 6.4) rejects a switch expression initialiser.
     static func initialSidebar() -> SidebarSelection {
@@ -25,20 +25,23 @@ struct ContentView: View {
         case "history": return .history
         case "projects": return .projects
         case "files": return .category(.files)
-        case "offload": return .offload
+        case "offload", "links": return .offload
         case "offloaded": return .offloaded
         case "map": return .map
-        case "links": return .links
         case "clean": return .all
         default: return .map
         }
     }
+
+    static func initialOffloadTab() -> OffloadHubView.Tab {
+        Snapshotter.argument("--sidebar") == "offload" ? .archive : .links
+    }
     @State private var selectedRuleID: String?
 
-    /// The reclaimable-by-tier gauge belongs to the clean-up screens; the map and links have their own headers.
+    /// The reclaimable-by-tier gauge belongs to the clean-up screens; the map and external-drive hub have their own headers.
     private var showsCleanHeader: Bool {
         switch sidebar ?? .map {
-        case .map, .links: false
+        case .map, .offload, .offloaded: false
         default: true
         }
     }
@@ -58,14 +61,12 @@ struct ContentView: View {
                 switch sidebar ?? .map {
                 case .map:
                     MapView()
-                case .links:
-                    LinksView()
                 case .history:
                     HistoryView()
                 case .projects:
                     ProjectsView()
                 case .offload:
-                    OffloadView()
+                    OffloadHubView(tab: $offloadTab)
                 case .offloaded:
                     OffloadedView()
                 case .all:
@@ -82,6 +83,10 @@ struct ContentView: View {
             .sheet(isPresented: Binding(get: { model.restoreSession != nil },
                                         set: { if !$0 { model.dismissRestore() } })) {
                 RestoreSheet().environment(model).interactiveDismissDisabled(model.restoreSession?.isRunning ?? false)
+            }
+            .sheet(isPresented: Binding(get: { model.links.run != nil },
+                                        set: { if !$0 { model.links.dismissRun() } })) {
+                LinkRunSheet().environment(model).interactiveDismissDisabled(model.links.run?.isRunning ?? false)
             }
         }
         .sheet(isPresented: Binding(get: { model.cleanSession != nil },
@@ -129,7 +134,7 @@ struct MainToolbar: ToolbarContent {
             } label: {
                 Text(plan.isEmpty ? "Review…" : "Review \(selectionSummary(plan))…")
             }
-            .buttonStyle(.glassProminent)
+            .prominentActionButtonStyle()
             .help("Review the selected items before anything is removed (⌘↩)")
             .disabled(plan.isEmpty)
         }
@@ -180,5 +185,17 @@ struct FullDiskAccessBanner: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(.orange.opacity(0.10))
+    }
+}
+
+extension View {
+    /// Uses macOS 26's Liquid Glass prominent style when available, falling back to `.borderedProminent` on macOS 15.
+    @ViewBuilder
+    func prominentActionButtonStyle() -> some View {
+        if #available(macOS 26, *) {
+            buttonStyle(.glassProminent)
+        } else {
+            buttonStyle(.borderedProminent)
+        }
     }
 }

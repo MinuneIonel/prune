@@ -116,6 +116,19 @@ extension GroundControlModel {
 
     public var offloadCandidateTotal: Int64 { offloadCandidates.reduce(0) { $0 + ($1.size ?? 0) } }
 
+    /// Combined bytes ready to offload across both Linked Folders and Archive candidates.
+    public var totalOffloadableBytes: Int64 { offloadCandidateTotal + links.offloadableBytes }
+
+    /// Total items living on external drives across both Archived offloads and Linked Folder offloads.
+    public var totalOffloadedCount: Int { offloadRecords.count + links.offloadedItems.count }
+
+    /// Refreshes both Archive offload status/records and Linked Folders comparisons.
+    public func refreshAllOffloads() async {
+        async let dest: Void = refreshDestinationNow()
+        await links.compareAll()
+        await dest
+    }
+
     public func isOffloadChecked(_ c: OffloadCandidate) -> Bool { checkedOffloads.contains(c.id) }
 
     public func setOffloadChecked(_ on: Bool, _ c: OffloadCandidate) {

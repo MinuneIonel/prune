@@ -48,9 +48,10 @@ public struct FixtureWorld: Sendable {
         let home = root.appending(path: "home", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
         let nas = root.standardizedFileURL.appending(path: "NAS", directoryHint: .isDirectory)
+        let drive = root.standardizedFileURL.appending(path: "Drive", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: nas, withIntermediateDirectories: true)
         let world = FixtureWorld(root: root.standardizedFileURL, home: home.standardizedFileURL, runner: SimulatedRunner(),
-                                 isEmpty: empty, nasProbe: FakeVolumeProbe(root: nas))
+                                 isEmpty: empty, nasProbe: FakeVolumeProbe(roots: [nas, drive]))
         if empty {
             try world.settingsStore.save(world.settings)
         } else {
