@@ -363,6 +363,23 @@ struct ProjectTests {
         #expect(f.exists(URL(filePath: nm)))
     }
 
+    /// Git gone (tools removed, or it won't start): nothing can vouch for tracked files, so nothing is deleted.
+    @Test func hibernationTouchesNothingInAGitProjectWhenGitCannotRun() async throws {
+        let f = try Fixture()
+        let app = f.home.appending(path: "WebstormProjects/app")
+        try f.text("WebstormProjects/app/Podfile", "")
+        try f.text("WebstormProjects/app/Pods/Patched/fix.m", "committed")
+        try FixtureGit.commitAll(app, date: longAgo)
+        try f.text("WebstormProjects/app/Pods/Patched/fix.m", "edited, not committed")
+
+        let pods = app.appending(path: "Pods")
+        let engine = CleanEngine(rules: [], context: f.context(), history: f.historyLog, freeSpace: { 0 }, git: FakeRunner())
+        let report = await engine.clean([CleanRequest(ruleID: ProjectHibernation.ruleID(for: app), itemIDs: [pods.path])],
+                                        execute: true)
+        #expect(report.outcomes.first?.status != .cleaned)
+        #expect(f.exists(pods.appending(path: "Patched/fix.m")))
+    }
+
     @Test func settingsDecodeProjectFieldsTolerantly() throws {
         let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"staleAfterDays": 30}"#.utf8))
         #expect(old.staleAfterDays == 30 && old.pinnedProjects.isEmpty && old.ignoredProjects.isEmpty)

@@ -229,7 +229,7 @@ struct MapView: View {
         .confirmationDialog("Move “\(pendingTrash?.name ?? "")” to the Trash?",
                             isPresented: Binding(get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } }),
                             presenting: pendingTrash) { node in
-            Button("Move to Trash", role: .destructive) { atlas.moveToTrash(node) }
+            Button("Move to Trash", role: .destructive) { Task { await atlas.moveToTrash(node) } }
         } message: { node in
             Text("\(ByteFormat.string(node.size)). You can put it back from the Trash until you empty it; the space is freed when you do.")
         }

@@ -218,6 +218,32 @@ enum XAttr {
         return out.sorted { $0.0 < $1.0 }
     }
 
+    /// Like `read`, but throws when anything can't be read instead of leaving it out. A file system without
+    /// extended attributes simply has none.
+    static func readAll(_ path: String) throws -> [String: Data] {
+        let size = listxattr(path, nil, 0, XATTR_NOFOLLOW)
+        if size < 0 {
+            if errno == ENOTSUP { return [:] }
+            throw posixError("can't read the metadata of", path)
+        }
+        guard size > 0 else { return [:] }
+        var names = [CChar](repeating: 0, count: size)
+        let n = listxattr(path, &names, size, XATTR_NOFOLLOW)
+        guard n >= 0 else { throw posixError("can't read the metadata of", path) }
+        var out: [String: Data] = [:]
+        for raw in names[0..<n].split(separator: 0) {
+            let name = String(decoding: raw.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            guard !excluded.contains(name) else { continue }
+            let length = getxattr(path, name, nil, 0, 0, XATTR_NOFOLLOW)
+            guard length >= 0 else { throw posixError("can't read the metadata of", path) }
+            var value = Data(count: length)
+            let got = value.withUnsafeMutableBytes { getxattr(path, name, $0.baseAddress, length, 0, XATTR_NOFOLLOW) }
+            guard got == length else { throw posixError("can't read the metadata of", path) }
+            out[name] = value
+        }
+        return out
+    }
+
     /// Order-independent digest of names and values (nil when there are none).
     static func digest(_ attrs: [(name: String, value: Data)]) -> String? {
         guard !attrs.isEmpty else { return nil }

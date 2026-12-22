@@ -46,7 +46,8 @@ public enum FileBackupStatus: String, Codable, Sendable {
     case missing
     /// On both sides, but the local one is newer or a different size.
     case changed
-    /// On both sides, but the backup's copy is the newer one. Never overwritten automatically.
+    /// On both sides, but the backup's copy is the newer one, or it isn't clear which copy belongs to which file
+    /// (names that differ only in case). Never overwritten automatically.
     case conflict
     /// Only on the backup (offloaded earlier, or deleted locally).
     case backupOnly
@@ -60,6 +61,17 @@ public struct FileDiff: Sendable, Hashable {
     public var bytes: Int64
     public var lastUsed: Date?
     public var modified: Date?
+    /// The backup's copy this file was compared with; nil when there is none.
+    public var backup: BackupCopy? = nil
+}
+
+/// A file on the backup as the comparison saw it.
+public struct BackupCopy: Sendable, Hashable {
+    /// Its own path below the backup folder: on a case-sensitive drive the spelling can differ from the local one.
+    public var relativePath: String
+    public var bytes: Int64
+    /// Seconds since 1970.
+    public var modified: Double
 }
 
 public enum EntryState: String, Codable, Sendable {
@@ -180,34 +192,52 @@ public enum LinkScanner {
     }
 
     static func isSkipped(_ name: String) -> Bool {
-        name == ".DS_Store" || name.hasPrefix("._") || name.hasSuffix(LinkEngine.partialSuffix)
+        name == ".DS_Store" || name.hasPrefix("._") || (name.hasPrefix(".") && name.hasSuffix(LinkEngine.partialSuffix))
             || [".localized", ".Spotlight-V100", ".fseventsd", ".Trashes", ".TemporaryItems", ".DocumentRevisions-V100"].contains(name)
     }
 
-    /// Every regular file below `root` (optionally only below its top-level item `entry`), keyed by relative path,
-    /// plus any symbolic links found (which aren't followed or mirrored to plain folders).
-    static func walkWithSymlinks(_ root: String, entry: String? = nil,
-                                 cancel: CancellationFlag) -> (files: [String: FileFact], symlinks: [String]) {
-        var out: [String: FileFact] = [:]
+    /// What a walk found, and what it couldn't look at.
+    struct Inventory {
+        /// Keyed by relative path.
+        var files: [String: FileFact] = [:]
+        /// Parents before children, starting with the walked item itself.
+        var directories: [String] = []
+        /// Not followed or mirrored.
         var symlinks: [String] = []
+        /// Folders and items that couldn't be read: the rest says nothing about what is in them.
+        var unreadable: [String] = []
+    }
+
+    /// Everything below `root` (optionally only below its top-level item `entry`).
+    static func inventory(_ root: String, entry: String? = nil, cancel: CancellationFlag) -> Inventory {
+        var out = Inventory()
         func visit(_ path: String, _ rel: String) {
             if cancel.isCancelled { return }
             var st = stat()
-            guard lstat(path, &st) == 0 else { return }
+            guard lstat(path, &st) == 0 else {
+                out.unreadable.append(rel)
+                return
+            }
             switch st.st_mode & S_IFMT {
             case S_IFDIR:
-                for name in DiskSizer.listDirectory(path) where !isSkipped(name) {
+                if !rel.isEmpty { out.directories.append(rel) }
+                guard let names = DiskSizer.readDirectory(path) else {
+                    out.unreadable.append(rel)
+                    return
+                }
+                for name in names where !isSkipped(name) {
                     visit(path + "/" + name, rel.isEmpty ? name : rel + "/" + name)
                 }
             case S_IFREG:
                 guard !rel.isEmpty else { return }
                 let m = Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9
                 let a = Double(st.st_atimespec.tv_sec) + Double(st.st_atimespec.tv_nsec) / 1e9
-                out[rel] = FileFact(size: Int64(st.st_size), modified: m, used: max(m, a))
+                out.files[rel] = FileFact(size: Int64(st.st_size), modified: m, used: max(m, a))
             case S_IFLNK:
-                if !rel.isEmpty { symlinks.append(rel) }
+                if !rel.isEmpty { out.symlinks.append(rel) }
             default:
-                return
+                // A pipe, socket or device: nothing that could be copied or compared.
+                out.unreadable.append(rel)
             }
         }
         if let entry {
@@ -215,11 +245,11 @@ public enum LinkScanner {
         } else {
             visit(root, "")
         }
-        return (out, symlinks)
+        return out
     }
 
     static func walk(_ root: String, entry: String? = nil, cancel: CancellationFlag) -> [String: FileFact] {
-        walkWithSymlinks(root, entry: entry, cancel: cancel).files
+        inventory(root, entry: entry, cancel: cancel).files
     }
 
     /// True when the volume holding `path` (or its nearest existing ancestor) is case-insensitive
@@ -235,7 +265,7 @@ public enum LinkScanner {
         return pathconf(cur, _PC_CASE_SENSITIVE) == 0
     }
 
-    private static func resolvedEntryName(in root: String, matching entry: String, caseInsensitive: Bool) -> String {
+    static func resolvedEntryName(in root: String, matching entry: String, caseInsensitive: Bool) -> String {
         if FS.exists(URL(filePath: root + "/" + entry)) { return entry }
         guard caseInsensitive else { return entry }
         return DiskSizer.listDirectory(root).first { $0.caseInsensitiveCompare(entry) == .orderedSame } ?? entry
@@ -256,21 +286,41 @@ public enum LinkScanner {
         let remoteEntry = entry.map { resolvedEntryName(in: dstRoot, matching: $0, caseInsensitive: foldCase) }
         let local = walk(srcRoot, entry: localEntry, cancel: cancel)
         let remote = connected ? walk(dstRoot, entry: remoteEntry, cancel: cancel) : [:]
-        var remoteByKey: [String: (rel: String, fact: FileFact)] = [:]
-        remoteByKey.reserveCapacity(remote.count)
-        for (rel, fact) in remote.sorted(by: { $0.key < $1.key }) {
-            let key = foldCase ? rel.lowercased() : rel
-            if remoteByKey[key] == nil { remoteByKey[key] = (rel, fact) }
+        return compare(local: local, remote: remote, foldCase: foldCase,
+                       destinationFolds: caseInsensitive ?? isCaseInsensitiveVolume(dstRoot))
+    }
+
+    /// Pairs up the two sides. With `foldCase`, names that differ only in case belong together, but only while that
+    /// is unambiguous: an exact match always wins, and with several candidates nothing is assumed (`conflict`).
+    static func compare(local: [String: FileFact], remote: [String: FileFact], foldCase: Bool,
+                        destinationFolds: Bool) -> [FileDiff] {
+        var remoteByKey: [String: [String]] = [:]
+        var localCount: [String: Int] = [:]
+        if foldCase {
+            for rel in remote.keys { remoteByKey[rel.lowercased(), default: []].append(rel) }
+            for rel in local.keys { localCount[rel.lowercased(), default: 0] += 1 }
         }
-        var matchedRemoteKeys: Set<String> = []
-        matchedRemoteKeys.reserveCapacity(local.count)
+        /// The backup's path for a local file, or `ambiguous` when more than one pairing is possible.
+        func partner(of rel: String) -> (path: String?, ambiguous: Bool) {
+            if remote[rel] != nil { return (rel, false) }
+            guard foldCase else { return (nil, false) }
+            let key = rel.lowercased()
+            let candidates = remoteByKey[key] ?? []
+            // Two local files, one name on the drive: writing either could replace the other.
+            if localCount[key, default: 0] > 1 { return (nil, destinationFolds) }
+            return candidates.count > 1 ? (nil, true) : (candidates.first, false)
+        }
+
+        var matched: Set<String> = []
         var out: [FileDiff] = []
         out.reserveCapacity(local.count)
         for (rel, l) in local {
-            let key = foldCase ? rel.lowercased() : rel
             let status: FileBackupStatus
-            if let r = remoteByKey[key]?.fact {
-                matchedRemoteKeys.insert(key)
+            var backup: BackupCopy?
+            let (path, ambiguous) = partner(of: rel)
+            if let path, let r = remote[path] {
+                matched.insert(path)
+                backup = BackupCopy(relativePath: path, bytes: r.size, modified: r.modified)
                 let sameDate = abs(l.modified - r.modified) <= dateTolerance
                 if l.size == r.size && sameDate {
                     status = .backedUp
@@ -280,15 +330,13 @@ public enum LinkScanner {
                     status = .changed
                 }
             } else {
-                status = .missing
+                status = ambiguous ? .conflict : .missing
             }
             out.append(FileDiff(relativePath: rel, status: status, bytes: l.size,
                                 lastUsed: Date(timeIntervalSince1970: l.used),
-                                modified: Date(timeIntervalSince1970: l.modified)))
+                                modified: Date(timeIntervalSince1970: l.modified), backup: backup))
         }
-        for (rel, r) in remote {
-            let key = foldCase ? rel.lowercased() : rel
-            guard !matchedRemoteKeys.contains(key) else { continue }
+        for (rel, r) in remote where !matched.contains(rel) {
             out.append(FileDiff(relativePath: rel, status: .backupOnly, bytes: r.size, lastUsed: nil,
                                 modified: Date(timeIntervalSince1970: r.modified)))
         }

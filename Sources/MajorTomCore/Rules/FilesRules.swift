@@ -183,6 +183,42 @@ public enum UserFilesPolicy {
         isProject(names: Set(DiskSizer.listDirectory(path)))
     }
 
+    /// An app's catalog or database (Lightroom, Capture One, …): losing it loses every edit it holds.
+    public static func isCatalogFile(name: String) -> Bool {
+        neverListFileExtensions.contains((name as NSString).pathExtension.lowercased())
+    }
+
+    /// Why a folder may not go to the Trash as a whole.
+    public struct ProtectedContent: Sendable, Equatable {
+        public enum Kind: Sendable { case project, library, catalog, unreadable }
+        public var kind: Kind
+        public var path: String
+    }
+
+    /// The first thing below `folder` that must not be trashed along with it: a project or git repository, a
+    /// configured project root, an app-managed library or catalog, or a folder that can't be read (so nobody knows
+    /// what's in it). Links aren't followed and packages such as apps count as one item. Blocking: walks the folder.
+    public static func protectedContent(below folder: String, projectRoots: Set<String>) -> ProtectedContent? {
+        var stack = [clean(folder)]
+        while let dir = stack.popLast() {
+            if projectRoots.contains(dir) { return .init(kind: .project, path: dir) }
+            guard let names = DiskSizer.readDirectory(dir) else { return .init(kind: .unreadable, path: dir) }
+            if isProject(names: Set(names)) { return .init(kind: .project, path: dir) }
+            for name in names {
+                let path = dir + "/" + name
+                if isManagedLibrary(name: name) { return .init(kind: .library, path: path) }
+                var st = stat()
+                guard lstat(path, &st) == 0 else { return .init(kind: .unreadable, path: path) }
+                switch st.st_mode & S_IFMT {
+                case S_IFDIR: if !isPackage(name: name, path: path) { stack.append(path) }
+                case S_IFREG: if isCatalogFile(name: name) { return .init(kind: .catalog, path: path) }
+                default: break
+                }
+            }
+        }
+        return nil
+    }
+
     static func isProject(names: Set<String>) -> Bool {
         names.contains(".git") || !Walk.markers(in: names).isEmpty
             || names.contains { projectPackageExtensions.contains(($0 as NSString).pathExtension.lowercased()) }
