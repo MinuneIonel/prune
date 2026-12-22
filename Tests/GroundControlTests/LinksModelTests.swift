@@ -159,11 +159,66 @@ struct LinksModelTests {
         // Plain user folder can be trashed and is appended to history.jsonl as "space-map".
         let dumpNode = try #require(map.root.children.first { $0.name == "ScratchDump" })
         #expect(atlas.trashRefusal(dumpNode) == nil)
-        atlas.moveToTrash(dumpNode)
+        await atlas.moveToTrash(dumpNode)
         #expect(!FS.exists(disposable))
         #expect(FS.exists(w.world.trashFolder.appending(path: "ScratchDump/old.bin")))
         #expect(model.history.first?.ruleIDs == ["space-map"])
         #expect(model.historyRuleTitle(for: "space-map") == "Space map")
+    }
+
+    @Test func mapRefusesFoldersThatHoldSomethingProtected() async throws {
+        let w = try World()
+        let atlas = GroundControlModel(environment: w.env).atlas
+        let fm = FileManager.default
+        for (folder, inside) in [("HasRepo", "client/site/.git/HEAD"), ("HasLibrary", "old/Family.photoslibrary/database/Photos.sqlite"),
+                                 ("HasCatalog", "2024/Weddings.lrcat")] {
+            let file = w.url(folder + "/" + inside)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(count: 100_000).write(to: file)
+        }
+        let locked = w.url("HasLocked/private")
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: w.url("HasLocked/a.bin"))
+        #expect(chmod(locked.path, 0) == 0)
+        defer { chmod(locked.path, 0o755) }
+
+        await atlas.scanIfNeeded()
+        let map = try #require(atlas.map)
+        for name in ["HasRepo", "HasLibrary", "HasCatalog", "HasLocked"] {
+            let node = try #require(map.root.children.first { $0.name == name })
+            atlas.clearMessage()
+            await atlas.moveToTrash(node)
+            #expect(FS.exists(w.url(name)), "\(name) was moved to the Trash")
+            #expect(atlas.message != nil)
+        }
+    }
+
+    @Test func mapRefusesAFolderAroundAConfiguredProjectRoot() async throws {
+        let w = try World()
+        let model = GroundControlModel(environment: w.env)
+        // No project files in it: only the setting says this folder is one.
+        let file = w.url("Work/clients/brief.pdf")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: file)
+        var settings = model.atlas.settingsProvider?() ?? Settings()
+        settings.projectRoots = ["~/Work/clients"]
+        model.atlas.settingsProvider = { [settings] in settings }
+        await model.atlas.scanIfNeeded()
+        let work = try #require(model.atlas.map?.root.children.first { $0.name == "Work" })
+        await model.atlas.moveToTrash(work)
+        #expect(FS.exists(file))
+        #expect(model.atlas.message?.contains("clients") == true)
+    }
+
+    @Test func mapRefusesACatalogFileItself() async throws {
+        let w = try World()
+        let atlas = GroundControlModel(environment: w.env).atlas
+        let file = w.url("Loose/Weddings.lrcat")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(count: 100_000).write(to: file)
+        let node = MapNode(name: "Weddings.lrcat", path: file.path, size: 100_000, isDirectory: false, kind: .photo,
+                           origin: nil, lastUsed: nil, children: [], smallBytes: 0, smallCount: 0, kindBytes: [])
+        #expect(atlas.trashRefusal(node) != nil)
     }
 
     @Test func linksSupportPerEntryDiffPerEntryBackupAndPersistedThoroughToggle() async throws {

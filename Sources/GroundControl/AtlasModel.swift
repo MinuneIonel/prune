@@ -12,6 +12,8 @@ public final class AtlasModel {
 
     public private(set) var map: SpaceMap?
     public private(set) var isScanning = false
+    /// True while a folder is being looked through before it goes to the Trash.
+    public private(set) var isCheckingTrash = false
     public private(set) var progress: SpaceMapScanner.Progress?
     /// The folder being mapped.
     public private(set) var root: URL
@@ -106,7 +108,8 @@ public final class AtlasModel {
         scanner?.cancel.cancel()
     }
 
-    /// Why a node can't be moved to the Trash from the map, or nil when it can.
+    /// Why a node can't be moved to the Trash from the map, or nil when nothing about the item itself forbids it.
+    /// Cheap enough for menus; `moveToTrash` also looks at what a folder holds.
     public func trashRefusal(_ node: MapNode) -> String? {
         let homeURL = environment.context.home.standardizedFileURL
         let home = homeURL.path(percentEncoded: false).trimmingCharacters(in: ["/"])
@@ -123,6 +126,9 @@ public final class AtlasModel {
         }
         if UserFilesPolicy.isManagedLibrary(name: node.name) {
             return "App-managed libraries (Photos, Music, Final Cut, Capture One, …) stay."
+        }
+        if !node.isDirectory, UserFilesPolicy.isCatalogFile(name: node.name) {
+            return "This is an app's catalog: every edit it holds would go with it, so it stays."
         }
         if rel == "Movies/TV" || rel.hasPrefix("Movies/TV/") || rel == "Music/Music" || rel.hasPrefix("Music/Music/") {
             return "App-managed media folders stay."
@@ -172,13 +178,48 @@ public final class AtlasModel {
         }
     }
 
+    private static func refusalMessage(for found: UserFilesPolicy.ProtectedContent, in node: MapNode) -> String {
+        let inside = found.path.hasPrefix(node.path + "/") ? String(found.path.dropFirst(node.path.count + 1)) : node.name
+        return switch found.kind {
+        case .project: "“\(node.name)” holds a project or git repository (\(inside)), so it stays. Use Projects for that part."
+        case .library: "“\(node.name)” holds an app-managed library (\(inside)), so it stays."
+        case .catalog: "“\(node.name)” holds an app's catalog (\(inside)), so it stays."
+        case .unreadable: "“\(node.name)” holds something that can't be read (\(inside)), so there's no telling what would go with it. It stays."
+        }
+    }
+
     /// Moves one item to the Trash (the fixture's own Trash folder in fixture mode), logs it, then maps again.
-    public func moveToTrash(_ node: MapNode) {
+    /// A folder is walked first: it stays when anything protected is inside.
+    public func moveToTrash(_ node: MapNode) async {
         if let reason = trashRefusal(node) {
             message = reason
             return
         }
-        guard !isScanning else { return }
+        guard !isScanning, !isCheckingTrash else { return }
+        if node.isDirectory, !UserFilesPolicy.isPackage(name: node.name, path: node.path) {
+            isCheckingTrash = true
+            defer { isCheckingTrash = false }
+            message = "Checking what's inside “\(node.name)”…"
+            let settings = settingsProvider?() ?? environment.context.settings
+            let roots = Set(settings.expandedProjectRoots(home: environment.context.home).map {
+                "/" + $0.standardizedFileURL.path(percentEncoded: false).trimmingCharacters(in: ["/"])
+            })
+            let path = node.path
+            let found = await Task.detached(priority: .userInitiated) {
+                UserFilesPolicy.protectedContent(below: path, projectRoots: roots)
+            }.value
+            message = nil
+            if let found {
+                message = Self.refusalMessage(for: found, in: node)
+                return
+            }
+            // The walk took a moment: a map may have started, or the item changed.
+            guard !isScanning else { return }
+            if let reason = trashRefusal(node) {
+                message = reason
+                return
+            }
+        }
         do {
             try environment.remover.trash(URL(filePath: node.path))
             let item = HistoryEntry.ItemRecord(

@@ -347,7 +347,7 @@ private struct LinkEntryRow: View {
         case .offloaded:
             return "\(entry.backupOnlyCount) file\(entry.backupOnlyCount == 1 ? "" : "s") on the backup, none on this Mac"
         case .conflict:
-            return "\(entry.conflictCount) file\(entry.conflictCount == 1 ? " is" : "s are") newer on the backup than here. Nothing is overwritten; check by hand."
+            return "\(entry.conflictCount) file\(entry.conflictCount == 1 ? " is" : "s are") newer on the backup than here, or can't be matched because names differ only in case. Nothing is overwritten; check by hand."
         }
     }
 }

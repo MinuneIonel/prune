@@ -53,8 +53,9 @@ public struct LinkRunReport: Sendable, Equatable {
 /// offloaded things back. Every method is a dry run unless `execute` is true.
 ///
 /// The rules it never breaks: nothing on the backup is ever deleted; a newer file on the backup is never
-/// overwritten; a local item only leaves (to the Trash, never deleted) after every file in it has been compared
-/// with its copy by size, date and content right before.
+/// overwritten; a local item only leaves (to the Trash, never deleted) after everything in it could be read, every
+/// file has been compared with its copy by size, date and content right before, and the backup has its folders and
+/// metadata (Finder tags and other extended attributes) too.
 public struct LinkEngine: Sendable {
     static let partialSuffix = ".nspart"
     /// Files up to this size are compared by a hash of everything; bigger ones by size, date and a hash of
@@ -148,6 +149,13 @@ public struct LinkEngine: Sendable {
         var outcomes: [String: LinkOutcome] = [:]
         var order: [String] = []
         let (from, to) = action == .backUp ? (source, destination) : (destination, source)
+        // Bringing back leaves folders that are still here as they are, but not the ones the copying itself creates.
+        var alreadyHere: Set<String> = []
+        if execute, action == .bringBack {
+            for name in Set(todo.map { top($0.relativePath) }) where FS.exists(URL(filePath: to + "/" + name)) {
+                alreadyHere.formUnion(LinkScanner.inventory(to, entry: name, cancel: cancel).directories)
+            }
+        }
         for file in todo {
             if cancel.isCancelled { break }
             let name = top(file.relativePath)
@@ -159,8 +167,9 @@ public struct LinkEngine: Sendable {
                 do {
                     try ensureSameDrive(drive)
                     let base = state.doneBytes
-                    try LinkIO.copyVerified(from: from + "/" + file.relativePath, to: to + "/" + file.relativePath,
-                                            replaceExisting: action == .backUp, cancel: cancel) { written in
+                    let target = file.backup?.relativePath ?? file.relativePath
+                    try LinkIO.copyVerified(from: from + "/" + file.relativePath, to: to + "/" + target,
+                                            replacing: action == .backUp ? file.backup : nil, cancel: cancel) { written in
                         var s = state
                         s.doneBytes = base + written
                         progress(s)
@@ -177,8 +186,48 @@ public struct LinkEngine: Sendable {
             state.doneFiles += 1
             progress(state)
         }
+        if execute {
+            for name in order where outcomes[name]?.error == nil && !cancel.isCancelled {
+                do {
+                    try ensureSameDrive(drive)
+                    let folders = LinkScanner.inventory(from, entry: name, cancel: cancel).directories
+                    // The files are safe by now. A drive that can't hold a folder's metadata doesn't undo that;
+                    // offloading checks it again and refuses.
+                    try mirrorFolders(folders, from: from, to: to, leaving: alreadyHere, strict: false)
+                } catch {
+                    outcomes[name]?.error = String(describing: error)
+                }
+            }
+        }
         return LinkRunReport(action: action, executed: execute, outcomes: order.compactMap { outcomes[$0] },
                              cancelled: cancel.isCancelled)
+    }
+
+    /// Creates the folders missing on the other side (empty ones have no file to bring them along) and gives them
+    /// their metadata, except those in `leaving`. `strict` throws when the metadata can't be stored.
+    private func mirrorFolders(_ folders: [String], from: String, to: String, leaving: Set<String> = [],
+                               strict: Bool) throws {
+        let folds = LinkScanner.isCaseInsensitiveVolume(from) || LinkScanner.isCaseInsensitiveVolume(to)
+        var names: [String: String] = [:]   // local folder -> its spelling on the other side
+        for rel in folders {
+            let parent = (rel as NSString).deletingLastPathComponent, name = (rel as NSString).lastPathComponent
+            let parentThere = parent.isEmpty ? "" : (names[parent] ?? parent)
+            let base = parentThere.isEmpty ? to : to + "/" + parentThere
+            let there = LinkScanner.resolvedEntryName(in: base, matching: name, caseInsensitive: folds)
+            names[rel] = parentThere.isEmpty ? there : parentThere + "/" + there
+            let target = URL(filePath: base + "/" + there, directoryHint: .isDirectory)
+            if FS.exists(target) {
+                guard FS.isDirectory(target) else { throw LinkError("\(rel): something else has this name on the other side") }
+            } else {
+                do { try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true) } catch {
+                    throw LinkError("\(rel): couldn't create the folder (\(error.localizedDescription))")
+                }
+            }
+            if leaving.contains(names[rel] ?? rel) { continue }
+            do { try LinkIO.copyMetadata(from: from + "/" + rel, to: base + "/" + there) } catch {
+                if strict { throw LinkError("\(rel): \(error)") }
+            }
+        }
     }
 
     // MARK: Offload
@@ -203,12 +252,12 @@ public struct LinkEngine: Sendable {
             return LinkRunReport(action: .offload, executed: execute,
                                  outcomes: [LinkOutcome(name: link.name, error: String(describing: error))])
         }
-        var plans: [(name: String, files: [FileDiff], snapshot: [String: LinkScanner.FileFact], outcome: LinkOutcome)] = []
+        var plans: [(name: String, files: [FileDiff], snapshot: LinkScanner.Inventory, outcome: LinkOutcome)] = []
         for name in entries {
             var outcome = LinkOutcome(name: name)
             let path = source + "/" + name
             var files: [FileDiff] = []
-            var snapshot: [String: LinkScanner.FileFact] = [:]
+            var snapshot = LinkScanner.Inventory()
             if !validName(name) {
                 outcome.error = "Not an item of this folder."
             } else if protectedPaths.contains(path)
@@ -216,12 +265,14 @@ public struct LinkEngine: Sendable {
                             != URL(filePath: source).resolvingSymlinksInPath().path {
                 outcome.error = "This location is protected and is never moved to the Trash."
             } else {
-                let walked = LinkScanner.walkWithSymlinks(source, entry: name, cancel: cancel)
-                if !walked.symlinks.isEmpty {
+                let walked = LinkScanner.inventory(source, entry: name, cancel: cancel)
+                if let hidden = walked.unreadable.first {
+                    outcome.error = "\(hidden) can't be read, so it can't be checked against the backup. Nothing was moved."
+                } else if !walked.symlinks.isEmpty {
                     let n = walked.symlinks.count
                     outcome.skipped = "Contains \(n) symbolic link\(n == 1 ? "" : "s") that aren't mirrored to plain folders. Use Archive offload to preserve links."
                 } else {
-                    snapshot = walked.files
+                    snapshot = walked
                     files = LinkScanner.diff(link, entry: name, probe: probe, cancel: cancel).filter { $0.status != .backupOnly }
                     let unsafe = files.filter { $0.status != .backedUp }
                     if files.isEmpty {
@@ -229,6 +280,8 @@ public struct LinkEngine: Sendable {
                     } else if !unsafe.isEmpty {
                         outcome.skipped = "\(unsafe.count) file\(unsafe.count == 1 ? " isn't" : "s aren't") on the backup yet. Back up first."
                         files = []
+                    } else if Set(files.map(\.relativePath)) != Set(walked.files.keys) {
+                        outcome.error = "Changed while it was being compared; left in place."
                     }
                 }
             }
@@ -249,8 +302,11 @@ public struct LinkEngine: Sendable {
                 progress(state)
                 do {
                     try ensureSameDrive(drive)
-                    try LinkIO.verifySame(source + "/" + file.relativePath, destination + "/" + file.relativePath,
-                                          checksumCapBytes: fullHashCap)
+                    let here = source + "/" + file.relativePath
+                    let there = destination + "/" + (file.backup?.relativePath ?? file.relativePath)
+                    try LinkIO.verifySame(here, there, checksumCapBytes: fullHashCap)
+                    // Tags can change without the file's date changing, and older backups were made without them.
+                    if execute { try LinkIO.copyMetadata(from: here, to: there) }
                 } catch {
                     outcome.error = "\(file.relativePath): \(error)"
                     break
@@ -264,12 +320,15 @@ public struct LinkEngine: Sendable {
             if execute {
                 do {
                     try ensureSameDrive(drive)
-                    let again = LinkScanner.walkWithSymlinks(source, entry: plan.name, cancel: cancel)
-                    guard again.symlinks.isEmpty, Self.sameSnapshot(plan.snapshot, again.files) else {
+                    try mirrorFolders(plan.snapshot.directories, from: source, to: destination, strict: true)
+                    let again = LinkScanner.inventory(source, entry: plan.name, cancel: cancel)
+                    guard Self.sameSnapshot(plan.snapshot, again) else {
                         outcome.error = "Changed while it was being verified; left in place."
                         continue
                     }
                     try remover.trash(URL(filePath: source + "/" + plan.name))
+                } catch let error as LinkError {
+                    outcome.error = error.description
                 } catch {
                     outcome.error = "Couldn't move it to the Trash: \(error.localizedDescription)"
                 }
@@ -281,10 +340,12 @@ public struct LinkEngine: Sendable {
         return report
     }
 
-    private static func sameSnapshot(_ a: [String: LinkScanner.FileFact], _ b: [String: LinkScanner.FileFact]) -> Bool {
-        guard a.count == b.count else { return false }
-        for (rel, fa) in a {
-            guard let fb = b[rel], fa.size == fb.size, abs(fa.modified - fb.modified) <= 0.000_5 else { return false }
+    /// Both walks saw everything, and the same things.
+    private static func sameSnapshot(_ a: LinkScanner.Inventory, _ b: LinkScanner.Inventory) -> Bool {
+        guard a.unreadable.isEmpty, b.unreadable.isEmpty, a.symlinks.isEmpty, b.symlinks.isEmpty,
+              Set(a.directories) == Set(b.directories), a.files.count == b.files.count else { return false }
+        for (rel, fa) in a.files {
+            guard let fb = b.files[rel], fa.size == fb.size, abs(fa.modified - fb.modified) <= 0.000_5 else { return false }
         }
         return true
     }
@@ -376,13 +437,44 @@ enum LinkIO {
         }
     }
 
+    /// Set by macOS as files are opened and downloaded: copied where possible, but not worth keeping a folder on the
+    /// Mac for (`com.apple.macl` can't be written at all).
+    static let incidentalMetadata: Set<String> = ["com.apple.macl", "com.apple.lastuseddate#PS", "com.apple.quarantine"]
+
+    /// Gives `to` every extended attribute of `from` (Finder tags, comments, resource forks, …) and reads them back.
+    /// Attributes only `to` has stay, and so do its date and permissions. Throws when one that matters couldn't be
+    /// read or stored.
+    static func copyMetadata(from: String, to: String) throws {
+        let wanted: [String: Data]
+        do { wanted = try XAttr.readAll(from) } catch { throw LinkError(String(describing: error)) }
+        guard !wanted.isEmpty else { return }
+        var have = (try? XAttr.readAll(to)) ?? [:]
+        let stale = wanted.filter { have[$0.key] != $0.value }
+        guard !stale.isEmpty else { return }
+        var st = stat()
+        guard lstat(to, &st) == 0, (st.st_mode & S_IFMT) != S_IFLNK else { throw LinkError("the copy isn't there any more") }
+        // A read-only file (camera cards have them) takes no attributes, and writing some of them changes the date.
+        let readOnly = st.st_mode & S_IWUSR == 0
+        if readOnly { chmod(to, (st.st_mode & 0o7777) | S_IWUSR) }
+        XAttr.write(stale.map { (name: $0.key, value: $0.value) }, to: to)
+        if readOnly { chmod(to, st.st_mode & 0o7777) }
+        var times = [st.st_atimespec, st.st_mtimespec]
+        guard utimensat(AT_FDCWD, to, &times, AT_SYMLINK_NOFOLLOW) == 0 else { throw LinkError("couldn't keep the copy's date") }
+        have = (try? XAttr.readAll(to)) ?? [:]
+        if let lost = stale.keys.sorted().first(where: { !incidentalMetadata.contains($0) && have[$0] != wanted[$0] }) {
+            throw LinkError("the backup can't keep its Finder tags or other metadata (\(lost)). Use Archive offload to preserve them.")
+        }
+    }
+
     /// Copies `from` to `to` through a temporary file next to the target, reads the copy back from the drive and
-    /// compares it with what was read from the original, gives it the original's date, then renames it into place.
-    static func copyVerified(from: String, to: String, replaceExisting: Bool, cancel: CancellationFlag,
+    /// compares it with what was read from the original, gives it the original's date and metadata, then renames it
+    /// into place. `replacing` is the copy the comparison saw at `to`: only that one is ever replaced, not
+    /// something that appeared or changed since.
+    static func copyVerified(from: String, to: String, replacing: BackupCopy?, cancel: CancellationFlag,
                              written: (Int64) -> Void) throws {
         let before = try facts(from)
         let target = URL(filePath: to)
-        if !replaceExisting, FS.exists(target) { throw LinkError("something is already there") }
+        try checkTarget(to, replacing: replacing)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temp = target.deletingLastPathComponent().path(percentEncoded: false)
             + "." + target.lastPathComponent + LinkEngine.partialSuffix
@@ -427,7 +519,27 @@ enum LinkIO {
         guard try fingerprint(temp, full: true, noCache: true) == sourceHash else {
             throw LinkError("the copy read back differently from the original")
         }
-        guard rename(temp, to) == 0 else { throw LinkError("couldn't put the copy in place (\(String(cString: strerror(errno))))") }
+        // Best effort: the copy is good without it, and offloading checks the metadata itself.
+        try? copyMetadata(from: from, to: temp)
+        // The copy can take hours, so look at the target again right before it's replaced.
+        try checkTarget(to, replacing: replacing)
+        if FS.exists(target) {
+            guard rename(temp, to) == 0 else { throw LinkError("couldn't put the copy in place (\(String(cString: strerror(errno))))") }
+        } else {
+            do { try OffloadEngine.renameExclusive(URL(filePath: temp), target) } catch {
+                throw LinkError("couldn't put the copy in place (\(error))")
+            }
+        }
         finished = true
+    }
+
+    /// Throws unless `path` is free or still holds exactly the copy that was compared.
+    private static func checkTarget(_ path: String, replacing: BackupCopy?) throws {
+        guard FS.exists(URL(filePath: path)) else { return }
+        guard let replacing else { throw LinkError("something is already there") }
+        let now = try facts(path)
+        guard now.size == replacing.bytes, now.modified == replacing.modified else {
+            throw LinkError("the backup copy changed since the comparison; compare again")
+        }
     }
 }

@@ -157,11 +157,21 @@ public enum DiskSizer {
         return Date(timeIntervalSince1970: max(m, a))
     }
 
-    static func listDirectory(_ path: String) -> [String] {
-        guard let d = opendir(path) else { return [] }
+    /// Names in a folder, or nothing when it can't be read. Good enough for sizes and lists; anything that decides
+    /// whether a folder may be removed needs `readDirectory`.
+    static func listDirectory(_ path: String) -> [String] { readDirectory(path) ?? [] }
+
+    /// Names in a folder; nil when it can't be read completely, so "unreadable" is never mistaken for "empty".
+    static func readDirectory(_ path: String) -> [String]? {
+        guard let d = opendir(path) else { return nil }
         defer { closedir(d) }
         var names: [String] = []
-        while let e = readdir(d) {
+        while true {
+            errno = 0
+            guard let e = readdir(d) else {
+                if errno != 0 { return nil }
+                break
+            }
             let name = withUnsafePointer(to: e.pointee.d_name) {
                 $0.withMemoryRebound(to: CChar.self, capacity: Int(e.pointee.d_namlen) + 1) { String(cString: $0) }
             }

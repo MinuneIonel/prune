@@ -46,7 +46,9 @@ if (( ! DRY_RUN )) && [[ ! -d "$SOURCE" ]]; then
 fi
 
 # Refuse to replace a copy that is running (quit it from its menu bar item first).
-if ps -axo command= | grep -Fq "$TARGET/Contents/MacOS/"; then
+# Compares executable paths only (`comm`): searching whole command lines would also find the search itself.
+RUNNING=$'\n'"$(ps -axo comm=)"
+if [[ "$RUNNING" == *$'\n'"$TARGET/Contents/MacOS/"* ]]; then
   echo "Prune is running from $TARGET — quit it first (menu bar icon → Quit)." >&2
   exit 1
 fi

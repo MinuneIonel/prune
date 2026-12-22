@@ -110,7 +110,7 @@ public struct ProjectScanner: Sendable {
         for c in raw.candidates {
             var dir = StrippableDir(path: c.url, relativePath: c.rel, kind: c.kind, reason: c.reason)
             if info.trackedCandidates.contains(c.rel) {
-                dir.reason = "contains files tracked by git"
+                dir.reason = info.trackedIsKnown ? "contains files tracked by git" : "git couldn't say whether it holds tracked files"
                 skipped.append(dir)
                 continue
             }
@@ -198,6 +198,8 @@ public struct ProjectScanner: Sendable {
         var lastCommit: Date?
         var state = GitState()
         var trackedCandidates: Set<String> = []
+        /// False when git couldn't be asked, and every candidate counts as tracked.
+        var trackedIsKnown = true
         var ignoredCandidates: Set<String> = []
     }
 
@@ -234,16 +236,16 @@ public struct ProjectScanner: Sendable {
         if let r = await unpushed, r.succeeded {
             info.state.unpushedCommits = Int(r.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         }
-        if let r = await tracked {
-            if r.succeeded {
-                let files = r.stdoutString.split(separator: "\0").map(String.init)
-                for rel in rels where files.contains(where: { $0 == rel || $0.hasPrefix(rel + "/") }) {
-                    info.trackedCandidates.insert(rel)
-                }
-            } else {
-                // If git can't tell us, assume the worst: nothing in this repo is safe to strip.
-                info.trackedCandidates = Set(rels)
+        if let r = await tracked, r.succeeded {
+            let files = r.stdoutString.split(separator: "\0").map(String.init)
+            for rel in rels where files.contains(where: { $0 == rel || $0.hasPrefix(rel + "/") }) {
+                info.trackedCandidates.insert(rel)
             }
+        } else if !rels.isEmpty {
+            // If git can't tell us (it failed, or isn't there to run), assume the worst: nothing in this repo is
+            // safe to strip.
+            info.trackedCandidates = Set(rels)
+            info.trackedIsKnown = false
         }
         // check-ignore exits 1 when nothing is ignored; only exit 0 lists ignored paths.
         if let r = await ignored, r.exitCode == 0, !r.timedOut {
